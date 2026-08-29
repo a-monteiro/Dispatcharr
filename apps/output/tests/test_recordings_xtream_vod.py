@@ -53,12 +53,12 @@ class XcRecordingVodTests(TestCase):
     def test_completed_nonempty_recording_appears_in_dedicated_vod_category(self):
         categories = xc_get_vod_categories(self.user)
         self.assertIn(
-            {"category_id": "dispatcharr-recordings", "category_name": "Recordings", "parent_id": 0},
+            {"category_id": "999999999", "category_name": "Recordings", "parent_id": 0},
             categories,
         )
 
         streams = xc_get_vod_streams(
-            self.factory.get("/player_api.php"), self.user, "dispatcharr-recordings"
+            self.factory.get("/player_api.php"), self.user, "999999999"
         )
         self.assertEqual(len(streams), 1)
         self.assertEqual(streams[0]["stream_id"], f"recording-{self.recording.id}")
@@ -85,7 +85,7 @@ class XcRecordingVodTests(TestCase):
             custom_properties={"status": "completed", "file_path": "/missing/file.mkv"},
         )
         streams = xc_get_vod_streams(
-            self.factory.get("/player_api.php"), self.user, "dispatcharr-recordings"
+            self.factory.get("/player_api.php"), self.user, "999999999"
         )
         self.assertEqual([row["stream_id"] for row in streams], [f"recording-{self.recording.id}"])
 

@@ -1051,7 +1051,8 @@ def _xc_fetch_priority_distinct_relations(
     return rows
 
 
-RECORDING_VOD_CATEGORY_ID = "dispatcharr-recordings"
+# Stable numeric value: Xtream clients commonly parse category IDs as integers.
+RECORDING_VOD_CATEGORY_ID = "999999999"
 RECORDING_VOD_CATEGORY_NAME = "Recordings"
 RECORDING_VOD_STREAM_PREFIX = "recording-"
 
