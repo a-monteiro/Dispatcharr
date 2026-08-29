@@ -141,6 +141,51 @@ class XcRecordingVodTests(TestCase):
         self.assertNotIn("|AR| Series", [c["category_name"] for c in xc_get_series_categories(self.user)])
         self.assertNotIn(str(relation.id), [str(s["series_id"]) for s in xc_get_series(self.factory.get("/player_api.php"), self.user)])
 
+    def test_hindi_chinese_and_russian_vod_categories_are_hidden(self):
+        movie_stream_ids = []
+        series_relation_ids = []
+        for tag, language in (
+            ("IN", "Hindi"),
+            ("CN", "Chinese"),
+            ("RU", "Russian"),
+            ("IR", "Persian"),
+            ("PK", "Urdu"),
+        ):
+            movie_category = VODCategory.objects.create(
+                name=f"|{tag}| {language} Movies", category_type="movie"
+            )
+            movie = Movie.objects.create(name=f"{language} catalogue movie")
+            stream_id = f"{tag.lower()}-movie"
+            M3UMovieRelation.objects.create(
+                m3u_account=self.account,
+                movie=movie,
+                category=movie_category,
+                stream_id=stream_id,
+            )
+            movie_stream_ids.append(stream_id)
+
+            series_category = VODCategory.objects.create(
+                name=f"|{tag}| {language} Series", category_type="series"
+            )
+            series = Series.objects.create(name=f"{language} catalogue series")
+            relation = M3USeriesRelation.objects.create(
+                m3u_account=self.account,
+                series=series,
+                category=series_category,
+                external_series_id=f"{tag.lower()}-series",
+            )
+            series_relation_ids.append(str(relation.id))
+
+        movie_categories = [c["category_name"] for c in xc_get_vod_categories(self.user)]
+        movie_streams = [str(s["stream_id"]) for s in xc_get_vod_streams(self.factory.get("/player_api.php"), self.user)]
+        series_categories = [c["category_name"] for c in xc_get_series_categories(self.user)]
+        series_ids = [str(s["series_id"]) for s in xc_get_series(self.factory.get("/player_api.php"), self.user)]
+
+        self.assertFalse(any(name.startswith(("|IN|", "|CN|", "|RU|", "|IR|", "|PK|")) for name in movie_categories))
+        self.assertFalse(any(stream_id in movie_streams for stream_id in movie_stream_ids))
+        self.assertFalse(any(name.startswith(("|IN|", "|CN|", "|RU|", "|IR|", "|PK|")) for name in series_categories))
+        self.assertFalse(any(series_id in series_ids for series_id in series_relation_ids))
+
     def test_unfiltered_vod_streams_include_completed_recordings_for_clients_that_filter_locally(self):
         streams = xc_get_vod_streams(self.factory.get("/player_api.php"), self.user)
         self.assertIn(

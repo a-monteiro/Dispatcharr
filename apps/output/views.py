@@ -1000,6 +1000,16 @@ XC_SERIES_VALUE_FIELDS = (
 )
 
 
+XC_HIDDEN_VOD_LANGUAGE_TAGS = ("AR", "IN", "CN", "RU", "IR", "PK")
+
+
+def _xc_exclude_hidden_vod_language_categories(queryset, category_field="category__name"):
+    """Hide selected language-tagged imported VOD categories from XC output."""
+    for tag in XC_HIDDEN_VOD_LANGUAGE_TAGS:
+        queryset = queryset.exclude(**{f"{category_field}__istartswith": f"|{tag}|"})
+    return queryset
+
+
 def _xc_fetch_priority_distinct_relations(
     *,
     manager,
@@ -1018,8 +1028,8 @@ def _xc_fetch_priority_distinct_relations(
     """
     from django.db import connection, transaction
 
-    narrow_qs = manager.filter(**rel_filters).exclude(
-        category__name__istartswith="|AR|"
+    narrow_qs = _xc_exclude_hidden_vod_language_categories(
+        manager.filter(**rel_filters)
     )
 
     def _fetch_by_ids(ids):
@@ -1185,11 +1195,12 @@ def xc_get_vod_categories(user):
         })
 
     # All authenticated users get access to VOD from all active M3U accounts
-    categories = VODCategory.objects.filter(
-        category_type='movie',
-        m3umovierelation__m3u_account__is_active=True
-    ).exclude(
-        name__istartswith="|AR|"
+    categories = _xc_exclude_hidden_vod_language_categories(
+        VODCategory.objects.filter(
+            category_type='movie',
+            m3umovierelation__m3u_account__is_active=True,
+        ),
+        category_field="name",
     ).distinct().order_by(Lower("name"))
 
     for category in categories:
@@ -1289,11 +1300,12 @@ def xc_get_series_categories(user):
     response = []
 
     # All authenticated users get access to series from all active M3U accounts
-    categories = VODCategory.objects.filter(
-        category_type='series',
-        m3useriesrelation__m3u_account__is_active=True
-    ).exclude(
-        name__istartswith="|AR|"
+    categories = _xc_exclude_hidden_vod_language_categories(
+        VODCategory.objects.filter(
+            category_type='series',
+            m3useriesrelation__m3u_account__is_active=True,
+        ),
+        category_field="name",
     ).distinct().order_by(Lower("name"))
 
     for category in categories:
