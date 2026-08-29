@@ -369,7 +369,7 @@ def _xc_allowed_output_formats(user):
     return ['ts', 'mp4']
 
 
-def _build_xc_server_info(request, hostname, port):
+def _build_xc_server_info(request, hostname, port, protocol=None):
     """Build XC ``server_info``; keep timezone, ``time_now``, and EPG times in UTC.
 
     XC clients use ``server_info.timezone`` to interpret EPG start/end strings.
@@ -378,7 +378,7 @@ def _build_xc_server_info(request, hostname, port):
     # datetime.timezone.utc, not ZoneInfo("UTC"); avoids mis-set Docker /etc/timezone.
     return {
         "url": hostname,
-        "server_protocol": request.scheme,
+        "server_protocol": protocol or request.scheme,
         "port": port,
         "timezone": "UTC",
         "timestamp_now": int(time.time()),
@@ -393,12 +393,15 @@ def xc_get_info(request, full=False):
     if user is None:
         return JsonResponse({'error': 'Unauthorized'}, status=401)
 
-    raw_host = request.get_host()
+    raw_host = request.META.get("HTTP_X_FORWARDED_HOST", request.get_host()).split(",", 1)[0].strip()
+    forwarded_proto = request.META.get("HTTP_X_FORWARDED_PROTO", request.scheme).split(",", 1)[0].strip()
+    forwarded_port = request.META.get("HTTP_X_FORWARDED_PORT", "").split(",", 1)[0].strip()
     if ":" in raw_host:
-        hostname, port = raw_host.split(":", 1)
+        hostname, host_port = raw_host.rsplit(":", 1)
+        port = forwarded_port or host_port
     else:
         hostname = raw_host
-        port = "443" if request.is_secure() else "80"
+        port = forwarded_port or ("443" if forwarded_proto == "https" else "80")
 
     if user.stream_limit and user.stream_limit > 0:
         active_cons = len(get_user_active_connections(user.id))
@@ -419,7 +422,7 @@ def xc_get_info(request, full=False):
             "max_connections": str(max_connections),
             "allowed_output_formats": _xc_allowed_output_formats(user),
         },
-        "server_info": _build_xc_server_info(request, hostname, port),
+        "server_info": _build_xc_server_info(request, hostname, port, forwarded_proto),
     }
 
     if full == True:

@@ -21,6 +21,7 @@ from apps.vod.models import (
     VODCategory,
 )
 from apps.output.views import (
+    xc_get_info,
     xc_get_series,
     xc_get_series_categories,
     xc_get_vod_categories,
@@ -76,6 +77,22 @@ class XcRecordingVodTests(TestCase):
     def tearDown(self):
         if os.path.exists(self.file.name):
             os.unlink(self.file.name)
+
+    def test_xc_server_info_uses_forwarded_public_origin(self):
+        request = self.factory.get(
+            "/player_api.php",
+            {"username": self.user.username, "password": "xcpass"},
+            HTTP_HOST="192.168.1.34:30356",
+            HTTP_X_FORWARDED_HOST="tv.example.test",
+            HTTP_X_FORWARDED_PROTO="https",
+            HTTP_X_FORWARDED_PORT="443",
+        )
+
+        info = xc_get_info(request)
+
+        self.assertEqual(info["server_info"]["url"], "tv.example.test")
+        self.assertEqual(info["server_info"]["server_protocol"], "https")
+        self.assertEqual(info["server_info"]["port"], "443")
 
     def test_completed_nonempty_recording_appears_in_dedicated_vod_category(self):
         categories = xc_get_vod_categories(self.user)
