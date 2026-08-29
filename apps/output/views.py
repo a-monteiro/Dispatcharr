@@ -1015,7 +1015,9 @@ def _xc_fetch_priority_distinct_relations(
     """
     from django.db import connection, transaction
 
-    narrow_qs = manager.filter(**rel_filters)
+    narrow_qs = manager.filter(**rel_filters).exclude(
+        category__name__istartswith="|AR|"
+    )
 
     def _fetch_by_ids(ids):
         return list(
@@ -1169,23 +1171,25 @@ def xc_get_vod_categories(user):
 
     response = []
 
+    if next(_xc_completed_recordings_for_user(user), None):
+        response.append({
+            "category_id": RECORDING_VOD_CATEGORY_ID,
+            "category_name": RECORDING_VOD_CATEGORY_NAME,
+            "parent_id": 0,
+        })
+
     # All authenticated users get access to VOD from all active M3U accounts
     categories = VODCategory.objects.filter(
         category_type='movie',
         m3umovierelation__m3u_account__is_active=True
+    ).exclude(
+        name__istartswith="|AR|"
     ).distinct().order_by(Lower("name"))
 
     for category in categories:
         response.append({
             "category_id": str(category.id),
             "category_name": category.name,
-            "parent_id": 0,
-        })
-
-    if next(_xc_completed_recordings_for_user(user), None):
-        response.append({
-            "category_id": RECORDING_VOD_CATEGORY_ID,
-            "category_name": RECORDING_VOD_CATEGORY_NAME,
             "parent_id": 0,
         })
 
@@ -1202,9 +1206,10 @@ def xc_get_vod_streams(request, user, category_id=None):
 
     from apps.vod.models import M3UMovieRelation
 
+    requested_category_id = category_id
     rel_filters = {"m3u_account__is_active": True}
-    if category_id:
-        rel_filters["category_id"] = category_id
+    if requested_category_id:
+        rel_filters["category_id"] = requested_category_id
 
     relations = _xc_fetch_priority_distinct_relations(
         manager=M3UMovieRelation.objects,
@@ -1226,9 +1231,9 @@ def xc_get_vod_streams(request, user, category_id=None):
     append = streams.append
     for num, row in enumerate(relations, 1):
         custom_props = row['movie__custom_properties'] or {}
-        category_id = row['category_id']
-        category_id_str = str(category_id) if category_id else "0"
-        category_id_list = [category_id] if category_id else []
+        stream_category_id = row['category_id']
+        category_id_str = str(stream_category_id) if stream_category_id else "0"
+        category_id_list = [stream_category_id] if stream_category_id else []
         rating = row['movie__rating']
         logo_id = row['movie__logo_id']
 
@@ -1261,7 +1266,7 @@ def xc_get_vod_streams(request, user, category_id=None):
         })
 
     # Some Xtream clients fetch all VOD before filtering categories locally.
-    if not category_id:
+    if not requested_category_id:
         start_num = len(streams) + 1
         streams.extend(
             _xc_recording_row(recording, num)
@@ -1281,6 +1286,8 @@ def xc_get_series_categories(user):
     categories = VODCategory.objects.filter(
         category_type='series',
         m3useriesrelation__m3u_account__is_active=True
+    ).exclude(
+        name__istartswith="|AR|"
     ).distinct().order_by(Lower("name"))
 
     for category in categories:

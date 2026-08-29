@@ -12,7 +12,21 @@ from rest_framework.test import APIClient
 
 from apps.accounts.models import User
 from apps.channels.models import Channel, Recording
-from apps.output.views import xc_get_vod_categories, xc_get_vod_info, xc_get_vod_streams
+from apps.m3u.models import M3UAccount
+from apps.vod.models import (
+    Movie,
+    M3UMovieRelation,
+    M3USeriesRelation,
+    Series,
+    VODCategory,
+)
+from apps.output.views import (
+    xc_get_series,
+    xc_get_series_categories,
+    xc_get_vod_categories,
+    xc_get_vod_info,
+    xc_get_vod_streams,
+)
 
 
 class XcRecordingVodTests(TestCase):
@@ -29,6 +43,19 @@ class XcRecordingVodTests(TestCase):
             channel_number=900,
             name="Recording source",
             hidden_from_output=False,
+        )
+        self.account = M3UAccount.objects.create(
+            name=f"test-vod-{uuid4().hex[:8]}",
+            server_url="http://example.com",
+            is_active=True,
+        )
+        movie_category = VODCategory.objects.create(name="Action", category_type="movie")
+        movie = Movie.objects.create(name="Existing movie")
+        M3UMovieRelation.objects.create(
+            m3u_account=self.account,
+            movie=movie,
+            category=movie_category,
+            stream_id="existing-movie",
         )
         self.file = tempfile.NamedTemporaryFile(suffix=".mkv", delete=False)
         self.file.write(b"recording data")
@@ -52,6 +79,10 @@ class XcRecordingVodTests(TestCase):
 
     def test_completed_nonempty_recording_appears_in_dedicated_vod_category(self):
         categories = xc_get_vod_categories(self.user)
+        self.assertEqual(
+            categories[0],
+            {"category_id": "999999999", "category_name": "Recordings", "parent_id": 0},
+        )
         self.assertIn(
             {"category_id": "999999999", "category_name": "Recordings", "parent_id": 0},
             categories,
@@ -66,9 +97,38 @@ class XcRecordingVodTests(TestCase):
         self.assertEqual(streams[0]["container_extension"], "mkv")
         self.assertNotIn(self.file.name, str(streams[0]))
 
+    def test_arabic_prefixed_movie_category_and_streams_are_hidden(self):
+        category = VODCategory.objects.create(name="|AR| Movies", category_type="movie")
+        movie = Movie.objects.create(name="Arabic catalogue movie")
+        M3UMovieRelation.objects.create(
+            m3u_account=self.account,
+            movie=movie,
+            category=category,
+            stream_id="arabic-movie",
+        )
+
+        self.assertNotIn("|AR| Movies", [c["category_name"] for c in xc_get_vod_categories(self.user)])
+        self.assertNotIn("arabic-movie", [str(s["stream_id"]) for s in xc_get_vod_streams(self.factory.get("/player_api.php"), self.user)])
+
+    def test_arabic_prefixed_series_category_and_series_are_hidden(self):
+        category = VODCategory.objects.create(name="|AR| Series", category_type="series")
+        series = Series.objects.create(name="Arabic catalogue series")
+        relation = M3USeriesRelation.objects.create(
+            m3u_account=self.account,
+            series=series,
+            category=category,
+            external_series_id="arabic-series",
+        )
+
+        self.assertNotIn("|AR| Series", [c["category_name"] for c in xc_get_series_categories(self.user)])
+        self.assertNotIn(str(relation.id), [str(s["series_id"]) for s in xc_get_series(self.factory.get("/player_api.php"), self.user)])
+
     def test_unfiltered_vod_streams_include_completed_recordings_for_clients_that_filter_locally(self):
         streams = xc_get_vod_streams(self.factory.get("/player_api.php"), self.user)
-        self.assertEqual([row["stream_id"] for row in streams], [f"recording-{self.recording.id}"])
+        self.assertIn(
+            f"recording-{self.recording.id}",
+            [row["stream_id"] for row in streams],
+        )
 
     def test_incomplete_or_missing_recording_is_not_exposed(self):
         now = timezone.now()
