@@ -1216,13 +1216,11 @@ def stream_xc_movie(request, username, password, stream_id, extension):
     if custom_properties["xc_password"] != password:
         return Response({"error": "Invalid credentials"}, status=401)
 
-    if str(stream_id).startswith("recording-"):
-        from apps.channels.api_views import RecordingViewSet
-        from apps.output.views import _xc_get_available_recording
+    from apps.channels.api_views import RecordingViewSet
+    from apps.output.views import _xc_get_available_recording
 
-        recording = _xc_get_available_recording(user, stream_id)
-        if recording is None:
-            return JsonResponse({"error": "Movie not found"}, status=404)
+    recording = _xc_get_available_recording(user, stream_id)
+    if recording is not None:
         request.user = user
         return RecordingViewSet().file(request, pk=recording.pk)
 

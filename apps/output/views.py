@@ -1059,7 +1059,9 @@ def _xc_fetch_priority_distinct_relations(
 # Stable numeric value: Xtream clients commonly parse category IDs as integers.
 RECORDING_VOD_CATEGORY_ID = "999999999"
 RECORDING_VOD_CATEGORY_NAME = "Recordings"
-RECORDING_VOD_STREAM_PREFIX = "recording-"
+# Reserve a high, decimal-only range for virtual recording streams. Xtream
+# clients commonly parse stream IDs as integers, and real movie IDs are low DB IDs.
+RECORDING_VOD_STREAM_ID_BASE = 900_000_000
 
 
 def _xc_user_can_access_recording(user, recording):
@@ -1116,24 +1118,25 @@ def _xc_completed_recordings_for_user(user):
 
 
 def _xc_get_available_recording(user, stream_id):
-    """Return an XC-visible completed recording for its virtual stream ID."""
-    stream_id = str(stream_id)
-    if not stream_id.startswith(RECORDING_VOD_STREAM_PREFIX):
+    """Return an XC-visible completed recording for its numeric virtual stream ID."""
+    try:
+        recording_id = int(stream_id) - RECORDING_VOD_STREAM_ID_BASE
+    except (TypeError, ValueError):
+        return None
+    if recording_id <= 0:
         return None
 
     from apps.channels.models import Recording
 
     try:
-        recording = Recording.objects.select_related("channel").get(
-            pk=stream_id.removeprefix(RECORDING_VOD_STREAM_PREFIX)
-        )
-    except (Recording.DoesNotExist, ValueError):
+        recording = Recording.objects.select_related("channel").get(pk=recording_id)
+    except Recording.DoesNotExist:
         return None
     return recording if _xc_recording_is_available_to_user(user, recording) else None
 
 
 def _xc_recording_stream_id(recording):
-    return f"{RECORDING_VOD_STREAM_PREFIX}{recording.id}"
+    return str(RECORDING_VOD_STREAM_ID_BASE + recording.id)
 
 
 def _xc_recording_row(recording, num):
@@ -1573,10 +1576,8 @@ def xc_get_series_info(request, user, series_id):
 
 def xc_get_vod_info(request, user, vod_id):
     """Get detailed VOD (movie) information."""
-    if str(vod_id).startswith(RECORDING_VOD_STREAM_PREFIX):
-        recording = _xc_get_available_recording(user, vod_id)
-        if recording is None:
-            raise Http404()
+    recording = _xc_get_available_recording(user, vod_id)
+    if recording is not None:
         row = _xc_recording_row(recording, 1)
         return {
             "info": {

@@ -73,6 +73,7 @@ class XcRecordingVodTests(TestCase):
                 "title": "Hungarian Grand Prix",
             },
         )
+        self.recording_stream_id = str(900_000_000 + self.recording.id)
 
     def tearDown(self):
         if os.path.exists(self.file.name):
@@ -109,7 +110,7 @@ class XcRecordingVodTests(TestCase):
             self.factory.get("/player_api.php"), self.user, "999999999"
         )
         self.assertEqual(len(streams), 1)
-        self.assertEqual(streams[0]["stream_id"], f"recording-{self.recording.id}")
+        self.assertEqual(streams[0]["stream_id"], self.recording_stream_id)
         self.assertEqual(streams[0]["name"], "Hungarian Grand Prix")
         self.assertEqual(streams[0]["container_extension"], "mkv")
         self.assertNotIn(self.file.name, str(streams[0]))
@@ -143,7 +144,7 @@ class XcRecordingVodTests(TestCase):
     def test_unfiltered_vod_streams_include_completed_recordings_for_clients_that_filter_locally(self):
         streams = xc_get_vod_streams(self.factory.get("/player_api.php"), self.user)
         self.assertIn(
-            f"recording-{self.recording.id}",
+            self.recording_stream_id,
             [row["stream_id"] for row in streams],
         )
 
@@ -164,14 +165,14 @@ class XcRecordingVodTests(TestCase):
         streams = xc_get_vod_streams(
             self.factory.get("/player_api.php"), self.user, "999999999"
         )
-        self.assertEqual([row["stream_id"] for row in streams], [f"recording-{self.recording.id}"])
+        self.assertEqual([row["stream_id"] for row in streams], [self.recording_stream_id])
 
     def test_xc_movie_route_streams_completed_recording_with_range_support(self):
         with patch("apps.proxy.vod_proxy.views.network_access_allowed", return_value=True), patch(
             "apps.channels.api_views.network_access_allowed", return_value=True
         ):
             response = self.client.get(
-                f"/movie/{self.user.username}/xcpass/recording-{self.recording.id}.mkv",
+                f"/movie/{self.user.username}/xcpass/{self.recording_stream_id}.mkv",
                 HTTP_RANGE="bytes=0-3",
             )
         self.assertEqual(response.status_code, 206)
@@ -179,14 +180,14 @@ class XcRecordingVodTests(TestCase):
 
     def test_recording_info_is_available_only_to_authorized_user(self):
         info = xc_get_vod_info(
-            self.factory.get("/player_api.php"), self.user, f"recording-{self.recording.id}"
+            self.factory.get("/player_api.php"), self.user, self.recording_stream_id
         )
-        self.assertEqual(info["movie_data"]["stream_id"], f"recording-{self.recording.id}")
+        self.assertEqual(info["movie_data"]["stream_id"], self.recording_stream_id)
         self.assertNotIn(self.file.name, str(info))
 
         self.channel.hidden_from_output = True
         self.channel.save(update_fields=["hidden_from_output"])
         with self.assertRaises(Http404):
             xc_get_vod_info(
-                self.factory.get("/player_api.php"), self.user, f"recording-{self.recording.id}"
+                self.factory.get("/player_api.php"), self.user, self.recording_stream_id
             )
