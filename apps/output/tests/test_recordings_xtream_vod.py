@@ -16,6 +16,7 @@ from apps.m3u.models import M3UAccount
 from apps.vod.models import (
     Movie,
     M3UMovieRelation,
+    M3UVODCategoryRelation,
     M3USeriesRelation,
     Series,
     VODCategory,
@@ -57,6 +58,9 @@ class XcRecordingVodTests(TestCase):
             movie=movie,
             category=movie_category,
             stream_id="existing-movie",
+        )
+        M3UVODCategoryRelation.objects.create(
+            m3u_account=self.account, category=movie_category, enabled=True
         )
         self.file = tempfile.NamedTemporaryFile(suffix=".mkv", delete=False)
         self.file.write(b"recording data")
@@ -115,6 +119,36 @@ class XcRecordingVodTests(TestCase):
         self.assertEqual(streams[0]["container_extension"], "mkv")
         self.assertNotIn(self.file.name, str(streams[0]))
 
+    def test_disabled_vod_category_configuration_hides_movie_and_series(self):
+        movie_category = VODCategory.objects.create(name="|DE| Movies", category_type="movie")
+        movie = Movie.objects.create(name="German catalogue movie")
+        M3UMovieRelation.objects.create(
+            m3u_account=self.account,
+            movie=movie,
+            category=movie_category,
+            stream_id="german-movie",
+        )
+        M3UVODCategoryRelation.objects.create(
+            m3u_account=self.account, category=movie_category, enabled=False
+        )
+
+        series_category = VODCategory.objects.create(name="|DE| Series", category_type="series")
+        series = Series.objects.create(name="German catalogue series")
+        relation = M3USeriesRelation.objects.create(
+            m3u_account=self.account,
+            series=series,
+            category=series_category,
+            external_series_id="german-series",
+        )
+        M3UVODCategoryRelation.objects.create(
+            m3u_account=self.account, category=series_category, enabled=False
+        )
+
+        self.assertNotIn("|DE| Movies", [c["category_name"] for c in xc_get_vod_categories(self.user)])
+        self.assertNotIn("german-movie", [str(s["stream_id"]) for s in xc_get_vod_streams(self.factory.get("/player_api.php"), self.user)])
+        self.assertNotIn("|DE| Series", [c["category_name"] for c in xc_get_series_categories(self.user)])
+        self.assertNotIn(str(relation.id), [str(s["series_id"]) for s in xc_get_series(self.factory.get("/player_api.php"), self.user)])
+
     def test_arabic_prefixed_movie_category_and_streams_are_hidden(self):
         category = VODCategory.objects.create(name="|AR| Movies", category_type="movie")
         movie = Movie.objects.create(name="Arabic catalogue movie")
@@ -123,6 +157,10 @@ class XcRecordingVodTests(TestCase):
             movie=movie,
             category=category,
             stream_id="arabic-movie",
+        )
+
+        M3UVODCategoryRelation.objects.create(
+            m3u_account=self.account, category=category, enabled=False
         )
 
         self.assertNotIn("|AR| Movies", [c["category_name"] for c in xc_get_vod_categories(self.user)])
@@ -136,6 +174,10 @@ class XcRecordingVodTests(TestCase):
             series=series,
             category=category,
             external_series_id="arabic-series",
+        )
+
+        M3UVODCategoryRelation.objects.create(
+            m3u_account=self.account, category=category, enabled=False
         )
 
         self.assertNotIn("|AR| Series", [c["category_name"] for c in xc_get_series_categories(self.user)])
@@ -162,6 +204,9 @@ class XcRecordingVodTests(TestCase):
                 category=movie_category,
                 stream_id=stream_id,
             )
+            M3UVODCategoryRelation.objects.create(
+                m3u_account=self.account, category=movie_category, enabled=False
+            )
             movie_stream_ids.append(stream_id)
 
             series_category = VODCategory.objects.create(
@@ -173,6 +218,9 @@ class XcRecordingVodTests(TestCase):
                 series=series,
                 category=series_category,
                 external_series_id=f"{tag.lower()}-series",
+            )
+            M3UVODCategoryRelation.objects.create(
+                m3u_account=self.account, category=series_category, enabled=False
             )
             series_relation_ids.append(str(relation.id))
 

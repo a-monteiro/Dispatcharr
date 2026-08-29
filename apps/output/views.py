@@ -3,7 +3,7 @@ import json
 from django.urls import reverse
 from apps.channels.models import Channel, ChannelProfile, ChannelGroup, Stream
 from apps.channels.utils import format_channel_number, is_catchup_enabled
-from django.db.models import Prefetch
+from django.db.models import Prefetch, F
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 from apps.epg.models import ProgramData
@@ -1000,16 +1000,6 @@ XC_SERIES_VALUE_FIELDS = (
 )
 
 
-XC_HIDDEN_VOD_LANGUAGE_TAGS = ("AR", "IN", "CN", "RU", "IR", "PK")
-
-
-def _xc_exclude_hidden_vod_language_categories(queryset, category_field="category__name"):
-    """Hide selected language-tagged imported VOD categories from XC output."""
-    for tag in XC_HIDDEN_VOD_LANGUAGE_TAGS:
-        queryset = queryset.exclude(**{f"{category_field}__istartswith": f"|{tag}|"})
-    return queryset
-
-
 def _xc_fetch_priority_distinct_relations(
     *,
     manager,
@@ -1028,8 +1018,10 @@ def _xc_fetch_priority_distinct_relations(
     """
     from django.db import connection, transaction
 
-    narrow_qs = _xc_exclude_hidden_vod_language_categories(
-        manager.filter(**rel_filters)
+    narrow_qs = manager.filter(
+        **rel_filters,
+        category__m3u_relations__m3u_account=F("m3u_account"),
+        category__m3u_relations__enabled=True,
     )
 
     def _fetch_by_ids(ids):
@@ -1195,12 +1187,11 @@ def xc_get_vod_categories(user):
         })
 
     # All authenticated users get access to VOD from all active M3U accounts
-    categories = _xc_exclude_hidden_vod_language_categories(
-        VODCategory.objects.filter(
-            category_type='movie',
-            m3umovierelation__m3u_account__is_active=True,
-        ),
-        category_field="name",
+    categories = VODCategory.objects.filter(
+        category_type='movie',
+        m3umovierelation__m3u_account__is_active=True,
+        m3u_relations__m3u_account=F("m3umovierelation__m3u_account"),
+        m3u_relations__enabled=True,
     ).distinct().order_by(Lower("name"))
 
     for category in categories:
@@ -1300,12 +1291,11 @@ def xc_get_series_categories(user):
     response = []
 
     # All authenticated users get access to series from all active M3U accounts
-    categories = _xc_exclude_hidden_vod_language_categories(
-        VODCategory.objects.filter(
-            category_type='series',
-            m3useriesrelation__m3u_account__is_active=True,
-        ),
-        category_field="name",
+    categories = VODCategory.objects.filter(
+        category_type='series',
+        m3useriesrelation__m3u_account__is_active=True,
+        m3u_relations__m3u_account=F("m3useriesrelation__m3u_account"),
+        m3u_relations__enabled=True,
     ).distinct().order_by(Lower("name"))
 
     for category in categories:
