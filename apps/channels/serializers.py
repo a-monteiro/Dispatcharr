@@ -862,8 +862,9 @@ class RecordingSerializer(serializers.ModelSerializer):
 
         if start_time < now:
             # Optional: Adjust start_time if it's in the past but end_time is in the future
-            data["start_time"] = now  # or: timezone.now() + timedelta(seconds=1)
-        if end_time <= data["start_time"]:
+            start_time = now
+            data["start_time"] = start_time  # or: timezone.now() + timedelta(seconds=1)
+        if end_time <= start_time:
             raise serializers.ValidationError("End time must be after start time.")
 
         return data

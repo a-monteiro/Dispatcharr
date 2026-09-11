@@ -1410,6 +1410,14 @@ def _parse_epg_tv_movie_info(program):
 
 
 
+def _validate_dvr_hls_dir(hls_dir):
+    """Resolve an HLS work directory and require it to stay in the DVR jail."""
+    resolved_hls_dir = _resolve_recording_task_path(hls_dir)
+    if not resolved_hls_dir:
+        raise ValueError("DVR HLS directory escapes the recordings root.")
+    return resolved_hls_dir
+
+
 def _build_output_paths(channel, program, start_time, end_time, recording_id):
     """
     Build (final_path, hls_dir, final_filename) using DVR templates.
@@ -1536,7 +1544,9 @@ def _build_output_paths(channel, program, start_time, end_time, recording_id):
     os.makedirs(os.path.dirname(final_path), exist_ok=True)
 
     # HLS working directory: hidden and id-tagged alongside the final MKV.
-    hls_dir = os.path.join(os.path.dirname(final_path), f".dvr_{recording_id}_hls")
+    hls_dir = _validate_dvr_hls_dir(
+        os.path.join(os.path.dirname(final_path), f".dvr_{recording_id}_hls")
+    )
     return final_path, hls_dir, os.path.basename(final_path)
 
 
@@ -2022,7 +2032,11 @@ def run_recording(recording_id, channel_id, start_time_str, end_time_str):
     _stream_confirmed = False
 
     if hls_dir:
+        # Re-resolve immediately before capture so a symlink introduced after
+        # path construction cannot redirect FFmpeg outside the recordings jail.
+        hls_dir = _validate_dvr_hls_dir(hls_dir)
         os.makedirs(hls_dir, exist_ok=True)
+        hls_dir = _validate_dvr_hls_dir(hls_dir)
         hls_m3u8 = os.path.join(hls_dir, "index.m3u8")
         hls_seg_pattern = os.path.join(hls_dir, "seg_%05d.ts")
 

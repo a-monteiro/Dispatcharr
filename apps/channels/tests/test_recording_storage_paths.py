@@ -98,6 +98,32 @@ class RecordingStoragePathWriteTests(TestCase):
             props.get("_hls_dir"), str(self.recordings_root / ".dvr_safe_hls")
         )
 
+    def test_custom_properties_only_patch_preserves_storage_paths_without_500(self):
+        response = self.client.patch(
+            f"/api/channels/recordings/{self.recording.id}/",
+            {
+                "custom_properties": {
+                    "label": "Patched",
+                    "file_path": "/etc/passwd",
+                    "_hls_dir": "/tmp/evil-hls",
+                    "file_name": "evil.mkv",
+                }
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.recording.refresh_from_db()
+        props = self.recording.custom_properties or {}
+        self.assertEqual(props.get("label"), "Patched")
+        self.assertEqual(
+            props.get("file_path"), str(self.recordings_root / "safe.mkv")
+        )
+        self.assertEqual(
+            props.get("_hls_dir"), str(self.recordings_root / ".dvr_safe_hls")
+        )
+        self.assertEqual(props.get("file_name"), "safe.mkv")
+
     def test_resolve_helper_rejects_traversal(self):
         from apps.channels.api_views import _resolve_recording_storage_path
 
@@ -147,6 +173,36 @@ class RecordingStoragePathWriteTests(TestCase):
 
         self.assertTrue(Path(final_path).is_relative_to(self.recordings_root))
         self.assertTrue(Path(hls_dir).is_relative_to(self.recordings_root))
+
+    def test_output_paths_reject_existing_hls_symlink_outside_recordings_root(self):
+        from apps.channels.tasks import CoreSettings, _build_output_paths
+        from unittest.mock import MagicMock, patch
+
+        channel = MagicMock(name="Configured Root Channel")
+        channel.name = "Configured Root Channel"
+        now = timezone.now()
+        show_dir = self.recordings_root / "TV" / "Show"
+        show_dir.mkdir(parents=True)
+        outside = Path(tempfile.mkdtemp(prefix="dvr_hls_outside_"))
+        hls_link = show_dir / ".dvr_321_hls"
+        hls_link.symlink_to(outside, target_is_directory=True)
+        try:
+            with patch.object(
+                CoreSettings,
+                "get_dvr_tv_fallback_template",
+                return_value="TV/{show}/{start}.mkv",
+            ):
+                with self.assertRaisesRegex(ValueError, "HLS.*recordings root"):
+                    _build_output_paths(
+                        channel,
+                        {"title": "Show"},
+                        now,
+                        now + timedelta(hours=1),
+                        321,
+                    )
+        finally:
+            hls_link.unlink(missing_ok=True)
+            shutil.rmtree(outside, ignore_errors=True)
 
     def test_output_paths_reject_absolute_template_escape(self):
         from apps.channels.tasks import CoreSettings, _build_output_paths
