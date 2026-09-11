@@ -1328,8 +1328,9 @@ def _build_output_paths(channel, program, start_time, end_time, recording_id):
     directories unambiguously.
     """
     from core.models import CoreSettings
-    # Root for DVR recordings: fixed to /data/recordings inside the container
-    library_root = '/data/recordings'
+    from django.conf import settings
+
+    library_root = os.path.realpath(settings.DISPATCHARR_RECORDINGS_ROOT)
 
     (
         is_movie,
@@ -1408,16 +1409,21 @@ def _build_output_paths(channel, program, start_time, end_time, recording_id):
     # As a last resort for TV
     if not is_movie and not rel_path:
         rel_path = f"TV_Shows/{show}/S{season:02d}E{episode:02d}.mkv"
-    # Keep any leading folder like 'Recordings/' from the template so users can
-    # structure their library under /data as desired.
+    # Templates describe paths relative to the configured recordings root.
     if not rel_path.lower().endswith('.mkv'):
         rel_path = f"{rel_path}.mkv"
 
     # Normalize path (strip ./)
     if rel_path.startswith('./'):
         rel_path = rel_path[2:]
-    final_path = rel_path if rel_path.startswith('/') else os.path.join(library_root, rel_path)
-    final_path = os.path.normpath(final_path)
+    if os.path.isabs(rel_path):
+        raise ValueError("DVR recording templates must use relative paths.")
+    final_path = os.path.realpath(os.path.join(library_root, rel_path))
+    if not (
+        final_path == library_root
+        or final_path.startswith(library_root + os.sep)
+    ):
+        raise ValueError("DVR recording template escapes the recordings root.")
 
     # Avoid overwriting an existing MKV from a different recording.  The HLS
     # working directory is keyed by recording id, so it cannot collide and is

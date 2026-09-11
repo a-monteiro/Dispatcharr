@@ -77,6 +77,14 @@ else:
 
 ENABLE_IP_LOOKUP = os.environ.get("DISPATCHARR_ENABLE_IP_LOOKUP", "true").lower() == "true"
 
+DISPATCHARR_RECORDINGS_ROOT = os.path.normpath(
+    os.environ.get("DISPATCHARR_RECORDINGS_ROOT", "/data/recordings")
+)
+if not os.path.isabs(DISPATCHARR_RECORDINGS_ROOT) or DISPATCHARR_RECORDINGS_ROOT == os.path.sep:
+    raise ImproperlyConfigured(
+        "DISPATCHARR_RECORDINGS_ROOT must be an absolute, non-root path."
+    )
+
 # Set DEBUG to True for development, False for production
 if os.environ.get("DISPATCHARR_DEBUG", "False").lower() == "true":
     DEBUG = True
