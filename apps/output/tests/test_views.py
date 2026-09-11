@@ -22,6 +22,7 @@ from apps.output.views import (
 from apps.vod.models import (
     M3UMovieRelation,
     M3USeriesRelation,
+    M3UVODCategoryRelation,
     Movie,
     Series,
     VODCategory,
@@ -46,6 +47,31 @@ def _epg_response_without_redis(cache_key, source, **kwargs):
     response["Content-Disposition"] = 'attachment; filename="Dispatcharr.xml"'
     response["Cache-Control"] = "no-cache"
     return response
+
+
+class XcEnabledCategoryFixtureMixin:
+    """Create the enabled same-account category required by XC list policy."""
+
+    def _xc_relation(self, model, category_type, **kwargs):
+        category = kwargs.get("category")
+        if category is None:
+            category = VODCategory.objects.create(
+                name=f"XC {category_type} {uuid4().hex}", category_type=category_type
+            )
+            kwargs["category"] = category
+        relation = model._default_manager.create(**kwargs)
+        M3UVODCategoryRelation.objects.update_or_create(
+            m3u_account=kwargs["m3u_account"],
+            category=category,
+            defaults={"enabled": True},
+        )
+        return relation
+
+    def _movie_relation(self, **kwargs):
+        return self._xc_relation(M3UMovieRelation, "movie", **kwargs)
+
+    def _series_relation(self, **kwargs):
+        return self._xc_relation(M3USeriesRelation, "series", **kwargs)
 
 
 class OutputEndpointTestMixin:
@@ -377,7 +403,7 @@ class OutputEPGXMLEscapingTest(OutputEndpointTestMixin, TestCase):
             self._epg_cache_patch.start()
 
 
-class XcVodSeriesDistinctTests(TestCase):
+class XcVodSeriesDistinctTests(XcEnabledCategoryFixtureMixin, TestCase):
     def setUp(self):
         self.factory = RequestFactory()
         self.user = User.objects.create_user(
@@ -399,13 +425,13 @@ class XcVodSeriesDistinctTests(TestCase):
         low = self._account(f"low-{uuid4().hex[:6]}", priority=1)
         high = self._account(f"high-{uuid4().hex[:6]}", priority=10)
         movie = Movie.objects.create(name="Shared Movie", year=2020)
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=low,
             movie=movie,
             stream_id="low-stream",
             container_extension="mkv",
         )
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=high,
             movie=movie,
             stream_id="high-stream",
@@ -425,12 +451,12 @@ class XcVodSeriesDistinctTests(TestCase):
         )
         active_movie = Movie.objects.create(name="Active Movie")
         inactive_movie = Movie.objects.create(name="Inactive Only Movie")
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=active,
             movie=active_movie,
             stream_id="active-1",
         )
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=inactive,
             movie=inactive_movie,
             stream_id="inactive-1",
@@ -447,13 +473,13 @@ class XcVodSeriesDistinctTests(TestCase):
         comedy = VODCategory.objects.create(name="Comedy", category_type="movie")
         action_movie = Movie.objects.create(name="Action Movie")
         comedy_movie = Movie.objects.create(name="Comedy Movie")
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=account,
             movie=action_movie,
             category=action,
             stream_id="action-1",
         )
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=account,
             movie=comedy_movie,
             category=comedy,
@@ -470,10 +496,10 @@ class XcVodSeriesDistinctTests(TestCase):
         account = self._account(f"acct-{uuid4().hex[:6]}")
         zebra = Movie.objects.create(name="Zebra Film")
         apple = Movie.objects.create(name="Apple Film")
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=account, movie=zebra, stream_id="z-1"
         )
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=account, movie=apple, stream_id="a-1"
         )
 
@@ -496,7 +522,7 @@ class XcVodSeriesDistinctTests(TestCase):
                 "youtube_trailer": "yt123",
             },
         )
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=account,
             movie=movie,
             stream_id="rich-1",
@@ -518,7 +544,7 @@ class XcVodSeriesDistinctTests(TestCase):
         account = self._account(f"acct-{uuid4().hex[:6]}")
         logo = VODLogo.objects.create(name="Poster", url="http://example.com/poster.png")
         movie = Movie.objects.create(name="Logo Movie", logo=logo)
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=account,
             movie=movie,
             stream_id="logo-1",
@@ -532,12 +558,12 @@ class XcVodSeriesDistinctTests(TestCase):
         low = self._account(f"low-{uuid4().hex[:6]}", priority=1)
         high = self._account(f"high-{uuid4().hex[:6]}", priority=10)
         series = Series.objects.create(name="Shared Series", year=2019)
-        M3USeriesRelation.objects.create(
+        self._series_relation(
             m3u_account=low,
             series=series,
             external_series_id="low-series",
         )
-        high_rel = M3USeriesRelation.objects.create(
+        high_rel = self._series_relation(
             m3u_account=high,
             series=series,
             external_series_id="high-series",
@@ -554,12 +580,12 @@ class XcVodSeriesDistinctTests(TestCase):
         inactive = self._account(f"inactive-{uuid4().hex[:6]}", is_active=False)
         active_series = Series.objects.create(name="Active Series")
         inactive_series = Series.objects.create(name="Inactive Only Series")
-        M3USeriesRelation.objects.create(
+        self._series_relation(
             m3u_account=active,
             series=active_series,
             external_series_id="active-s",
         )
-        M3USeriesRelation.objects.create(
+        self._series_relation(
             m3u_account=inactive,
             series=inactive_series,
             external_series_id="inactive-s",
@@ -573,10 +599,10 @@ class XcVodSeriesDistinctTests(TestCase):
         account = self._account(f"acct-{uuid4().hex[:6]}")
         z = Series.objects.create(name="Zulu Show")
         a = Series.objects.create(name="Alpha Show")
-        M3USeriesRelation.objects.create(
+        self._series_relation(
             m3u_account=account, series=z, external_series_id="z"
         )
-        M3USeriesRelation.objects.create(
+        self._series_relation(
             m3u_account=account, series=a, external_series_id="a"
         )
 
@@ -588,7 +614,7 @@ class XcVodSeriesDistinctTests(TestCase):
     def test_vod_streams_dedupe_query_avoids_movie_join(self):
         account = self._account(f"acct-{uuid4().hex[:6]}")
         movie = Movie.objects.create(name="Query Shape Movie")
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=account, movie=movie, stream_id="qs-1"
         )
 
@@ -614,7 +640,7 @@ class XcVodSeriesDistinctTests(TestCase):
     def test_series_dedupe_query_avoids_series_join(self):
         account = self._account(f"acct-{uuid4().hex[:6]}")
         series = Series.objects.create(name="Query Shape Series")
-        M3USeriesRelation.objects.create(
+        self._series_relation(
             m3u_account=account, series=series, external_series_id="qs-s"
         )
 
@@ -651,7 +677,7 @@ XC_SERIES_KEYS = frozenset({
 })
 
 
-class XcVodSeriesRegressionTests(TestCase):
+class XcVodSeriesRegressionTests(XcEnabledCategoryFixtureMixin, TestCase):
     """Full output-shape and edge-case regressions for XC list endpoints."""
 
     def setUp(self):
@@ -679,7 +705,7 @@ class XcVodSeriesRegressionTests(TestCase):
     def test_vod_streams_response_keys(self):
         account = self._account(f"acct-{uuid4().hex[:6]}")
         movie = Movie.objects.create(name="Schema Movie", rating="10")
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=account, movie=movie, stream_id="schema-1"
         )
 
@@ -695,7 +721,7 @@ class XcVodSeriesRegressionTests(TestCase):
     def test_vod_streams_null_optional_fields(self):
         account = self._account(f"acct-{uuid4().hex[:6]}")
         movie = Movie.objects.create(name="Sparse Movie")
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=account,
             movie=movie,
             stream_id="sparse-1",
@@ -705,8 +731,7 @@ class XcVodSeriesRegressionTests(TestCase):
         stream = xc_get_vod_streams(self.request, self.user)[0]
 
         self.assertIsNone(stream["stream_icon"])
-        self.assertEqual(stream["category_id"], "0")
-        self.assertEqual(stream["category_ids"], [])
+        self.assertEqual(stream["category_ids"], [int(stream["category_id"])])
         self.assertEqual(stream["container_extension"], "mp4")
         self.assertEqual(stream["plot"], "")
         self.assertEqual(stream["trailer"], "")
@@ -720,13 +745,13 @@ class XcVodSeriesRegressionTests(TestCase):
         action = VODCategory.objects.create(name="Action", category_type="movie")
         comedy = VODCategory.objects.create(name="Comedy", category_type="movie")
         movie = Movie.objects.create(name="Dual Category Movie")
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=low,
             movie=movie,
             category=action,
             stream_id="low-cat",
         )
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=high,
             movie=movie,
             category=comedy,
@@ -742,7 +767,7 @@ class XcVodSeriesRegressionTests(TestCase):
         """No synced VODLogo: fall back to the winning relation's own list-sync icon."""
         account = self._account(f"acct-{uuid4().hex[:6]}")
         movie = Movie.objects.create(name="No Logo Movie")
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=account,
             movie=movie,
             stream_id="no-logo-1",
@@ -762,7 +787,7 @@ class XcVodSeriesRegressionTests(TestCase):
         account = self._account(f"acct-{uuid4().hex[:6]}")
         logo = VODLogo.objects.create(name="Synced", url="http://example.com/synced.png")
         movie = Movie.objects.create(name="Logo Movie", logo=logo)
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=account,
             movie=movie,
             stream_id="logo-1",
@@ -782,7 +807,7 @@ class XcVodSeriesRegressionTests(TestCase):
         account = self._account(f"acct-{uuid4().hex[:6]}")
         logo = VODLogo.objects.create(name="Synced", url="http://example.com/synced.png")
         movie = Movie.objects.create(name="Blank Key Movie", logo=logo)
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=account,
             movie=movie,
             stream_id="blank-key-1",
@@ -802,7 +827,7 @@ class XcVodSeriesRegressionTests(TestCase):
     def test_vod_streams_stream_icon_ignores_whitespace_only_image_keys(self):
         account = self._account(f"acct-{uuid4().hex[:6]}")
         movie = Movie.objects.create(name="Whitespace Key Movie")
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=account,
             movie=movie,
             stream_id="ws-key-1",
@@ -822,7 +847,7 @@ class XcVodSeriesRegressionTests(TestCase):
         """Empty detailed_info.backdrop_path must not block basic_data."""
         account = self._account(f"acct-{uuid4().hex[:6]}")
         series = Series.objects.create(name="Empty Bd Series")
-        M3USeriesRelation.objects.create(
+        self._series_relation(
             m3u_account=account,
             series=series,
             external_series_id="empty-bd-s",
@@ -841,7 +866,7 @@ class XcVodSeriesRegressionTests(TestCase):
         account = self._account(f"acct-{uuid4().hex[:6]}")
         logo = VODLogo.objects.create(name="Synced", url="http://example.com/synced.png")
         movie = Movie.objects.create(name="Logo Only Movie", logo=logo)
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=account,
             movie=movie,
             stream_id="logo-only-1",
@@ -873,7 +898,7 @@ class XcVodSeriesRegressionTests(TestCase):
                 "episode_run_time": "45",
             },
         )
-        relation = M3USeriesRelation.objects.create(
+        relation = self._series_relation(
             m3u_account=account,
             series=series,
             category=category,
@@ -904,7 +929,7 @@ class XcVodSeriesRegressionTests(TestCase):
         """No synced VODLogo: fall back to the winning relation's own list-sync cover."""
         account = self._account(f"acct-{uuid4().hex[:6]}")
         series = Series.objects.create(name="No Logo Series")
-        M3USeriesRelation.objects.create(
+        self._series_relation(
             m3u_account=account,
             series=series,
             external_series_id="no-logo-s",
@@ -928,12 +953,12 @@ class XcVodSeriesRegressionTests(TestCase):
             name="Multi Provider Series",
             custom_properties={"backdrop_path": ["https://cdn.example.com/stale.jpg"]},
         )
-        M3USeriesRelation.objects.create(
+        self._series_relation(
             m3u_account=low,
             series=series,
             external_series_id="low-s",
         )
-        M3USeriesRelation.objects.create(
+        self._series_relation(
             m3u_account=high,
             series=series,
             external_series_id="high-s",
@@ -954,7 +979,7 @@ class XcVodSeriesRegressionTests(TestCase):
         account = self._account(f"acct-{uuid4().hex[:6]}")
         logo = VODLogo.objects.create(name="Cover", url="http://example.com/cover.png")
         series = Series.objects.create(name="Logo Only Series", logo=logo)
-        M3USeriesRelation.objects.create(
+        self._series_relation(
             m3u_account=account,
             series=series,
             external_series_id="logo-only-s",
@@ -968,7 +993,7 @@ class XcVodSeriesRegressionTests(TestCase):
         account = self._account(f"acct-{uuid4().hex[:6]}")
         logo = VODLogo.objects.create(name="Cover", url="http://example.com/cover.png")
         series = Series.objects.create(name="Both Series", logo=logo)
-        M3USeriesRelation.objects.create(
+        self._series_relation(
             m3u_account=account,
             series=series,
             external_series_id="both-s",
@@ -985,7 +1010,7 @@ class XcVodSeriesRegressionTests(TestCase):
     def test_series_null_optional_fields(self):
         account = self._account(f"acct-{uuid4().hex[:6]}")
         series = Series.objects.create(name="Sparse Series")
-        M3USeriesRelation.objects.create(
+        self._series_relation(
             m3u_account=account,
             series=series,
             external_series_id="sparse-s",
@@ -994,8 +1019,7 @@ class XcVodSeriesRegressionTests(TestCase):
         row = xc_get_series(self.request, self.user)[0]
 
         self.assertIsNone(row["cover"])
-        self.assertEqual(row["category_id"], "0")
-        self.assertEqual(row["category_ids"], [])
+        self.assertEqual(row["category_ids"], [int(row["category_id"])])
         self.assertEqual(row["release_date"], "")
         self.assertEqual(row["releaseDate"], "")
         self.assertEqual(row["backdrop_path"], [])
@@ -1005,7 +1029,7 @@ class XcVodSeriesRegressionTests(TestCase):
     def test_series_release_date_falls_back_to_year(self):
         account = self._account(f"acct-{uuid4().hex[:6]}")
         series = Series.objects.create(name="Year Only", year=2018)
-        M3USeriesRelation.objects.create(
+        self._series_relation(
             m3u_account=account,
             series=series,
             external_series_id="year-s",
@@ -1021,13 +1045,13 @@ class XcVodSeriesRegressionTests(TestCase):
         a1 = self._account(f"a1-{uuid4().hex[:6]}", priority=5)
         a2 = self._account(f"a2-{uuid4().hex[:6]}", priority=5)
         movie = Movie.objects.create(name="Tie Movie")
-        first = M3UMovieRelation.objects.create(
+        first = self._movie_relation(
             m3u_account=a1,
             movie=movie,
             stream_id="first",
             container_extension="mkv",
         )
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=a2,
             movie=movie,
             stream_id="second",
@@ -1505,7 +1529,7 @@ class GenerateM3UCacheKeyTests(SimpleTestCase):
         self.assertEqual(lan_key, same_lan_key)
 
 
-class XcVodStreamsAdultContentTests(TestCase):
+class XcVodStreamsAdultContentTests(XcEnabledCategoryFixtureMixin, TestCase):
     def setUp(self):
         self.factory = RequestFactory()
         self.account = M3UAccount.objects.create(
@@ -1516,12 +1540,12 @@ class XcVodStreamsAdultContentTests(TestCase):
         )
         self.safe = Movie.objects.create(name="Family Movie", is_adult=False)
         self.adult = Movie.objects.create(name="Mature Movie", is_adult=True)
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=self.account,
             movie=self.safe,
             stream_id="safe-1",
         )
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=self.account,
             movie=self.adult,
             stream_id="adult-1",
@@ -1566,7 +1590,7 @@ class XcVodStreamsAdultContentTests(TestCase):
         self.assertEqual(names, {"Family Movie", "Mature Movie"})
 
 
-class XcVodAccessFlagTests(TestCase):
+class XcVodAccessFlagTests(XcEnabledCategoryFixtureMixin, TestCase):
     """``vod_movies_enabled`` / ``vod_series_enabled`` gate the XC VOD surface."""
 
     def setUp(self):
@@ -1584,14 +1608,14 @@ class XcVodAccessFlagTests(TestCase):
             name=f"Series {uuid4().hex[:6]}", category_type="series"
         )
         self.movie = Movie.objects.create(name="Gated Movie")
-        M3UMovieRelation.objects.create(
+        self._movie_relation(
             m3u_account=self.account,
             movie=self.movie,
             category=self.movie_category,
             stream_id="movie-1",
         )
         self.series = Series.objects.create(name="Gated Series")
-        self.series_relation = M3USeriesRelation.objects.create(
+        self.series_relation = self._series_relation(
             m3u_account=self.account,
             series=self.series,
             category=self.series_category,

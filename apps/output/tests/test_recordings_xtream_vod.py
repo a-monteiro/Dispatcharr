@@ -135,6 +135,20 @@ class XcRecordingVodTests(TestCase):
         self.assertEqual(info["movie_data"]["category_id"], RECORDING_VOD_CATEGORY_ID)
         self.assertNotIn(self.file_path, str(info))
 
+    def test_recording_list_and_info_preserve_xc_metadata(self):
+        row = self._vod_streams(category_id=RECORDING_VOD_CATEGORY_ID)[0]
+        info = xc_get_vod_info(
+            self.factory.get("/player_api.php"), self.user, self.recording_stream_id
+        )
+        self.assertEqual(row["name"], "Hungarian Grand Prix")
+        self.assertEqual(row["plot"], "Race recording")
+        self.assertEqual(row["release_date"], self.recording.end_time.date().isoformat())
+        self.assertEqual(row["year"], self.recording.end_time.year)
+        self.assertEqual(row["container_extension"], "mkv")
+        self.assertEqual(info["info"]["name"], row["name"])
+        self.assertEqual(info["info"]["plot"], row["plot"])
+        self.assertEqual(info["movie_data"]["container_extension"], "mkv")
+
     def test_movies_and_dvr_view_are_both_required(self):
         self.user.custom_properties = {
             "xc_password": "xcpass",
@@ -253,6 +267,48 @@ class XcRecordingVodTests(TestCase):
         self.assertEqual(response["Content-Range"], "bytes 0-3/14")
         self.assertEqual(b"".join(response.streaming_content), b"reco")
 
+    def test_recording_route_without_range_serves_full_response(self):
+        with patch(
+            "apps.proxy.vod_proxy.views.network_access_allowed", return_value=True
+        ):
+            response = self.client.get(
+                f"/movie/{self.user.username}/xcpass/{self.recording_stream_id}.mkv"
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Content-Length"], "14")
+        self.assertEqual(b"".join(response.streaming_content), b"recording data")
+
+    def test_recording_route_serves_suffix_and_open_ended_ranges(self):
+        with patch(
+            "apps.proxy.vod_proxy.views.network_access_allowed", return_value=True
+        ):
+            suffix = self.client.get(
+                f"/movie/{self.user.username}/xcpass/{self.recording_stream_id}.mkv",
+                HTTP_RANGE="bytes=-4",
+            )
+            open_ended = self.client.get(
+                f"/movie/{self.user.username}/xcpass/{self.recording_stream_id}.mkv",
+                HTTP_RANGE="bytes=10-",
+            )
+        self.assertEqual(suffix.status_code, 206)
+        self.assertEqual(suffix["Content-Range"], "bytes 10-13/14")
+        self.assertEqual(b"".join(suffix.streaming_content), b"data")
+        self.assertEqual(open_ended.status_code, 206)
+        self.assertEqual(open_ended["Content-Range"], "bytes 10-13/14")
+        self.assertEqual(b"".join(open_ended.streaming_content), b"data")
+
+    def test_recording_route_rejects_invalid_and_unsatisfiable_ranges(self):
+        for range_value in ("bytes=14-", "bytes=4-3", "bytes=abc-def", "bytes=0-1,3-4"):
+            with self.subTest(range_value=range_value), patch(
+                "apps.proxy.vod_proxy.views.network_access_allowed", return_value=True
+            ):
+                response = self.client.get(
+                    f"/movie/{self.user.username}/xcpass/{self.recording_stream_id}.mkv",
+                    HTTP_RANGE=range_value,
+                )
+            self.assertEqual(response.status_code, 416)
+            self.assertEqual(response["Content-Range"], "bytes */14")
+
     def test_recording_route_preserves_bad_auth_and_network_statuses(self):
         with patch(
             "apps.proxy.vod_proxy.views.network_access_allowed", return_value=True
@@ -278,6 +334,93 @@ class XcRecordingVodTests(TestCase):
                 f"/movie/{self.user.username}/xcpass/{self.recording_stream_id}.mkv"
             )
         self.assertEqual(response.status_code, 404)
+
+    def test_recording_disappearing_between_validation_and_serialization_is_skipped(self):
+        with patch(
+            "apps.output.views._xc_recording_file",
+            side_effect=[self.file_path, None],
+        ):
+            self.assertEqual(
+                self._vod_streams(category_id=RECORDING_VOD_CATEGORY_ID), []
+            )
+
+    def test_recording_disappearing_during_unfiltered_serialization_is_skipped(self):
+        with patch(
+            "apps.output.views._xc_recording_file",
+            side_effect=[self.file_path, None],
+        ):
+            rows = self._vod_streams()
+        self.assertEqual([row["stream_id"] for row in rows], [self.movie.id])
+
+    def test_recording_disappearing_between_validation_and_info_returns_404(self):
+        with patch(
+            "apps.output.views._xc_recording_file",
+            side_effect=[self.file_path, None],
+        ), self.assertRaises(Http404):
+            xc_get_vod_info(
+                self.factory.get("/player_api.php"), self.user, self.recording_stream_id
+            )
+
+    def test_recording_disappearing_before_playback_open_returns_404(self):
+        with patch(
+            "apps.proxy.vod_proxy.views.network_access_allowed", return_value=True
+        ), patch("apps.output.views.open", side_effect=FileNotFoundError, create=True):
+            response = self.client.get(
+                f"/movie/{self.user.username}/xcpass/{self.recording_stream_id}.mkv"
+            )
+        self.assertEqual(response.status_code, 404)
+
+    def test_numeric_movie_id_collision_preserves_ordinary_movie(self):
+        colliding_movie = Movie.objects.create(
+            id=int(self.recording_stream_id), name="Colliding movie"
+        )
+        M3UMovieRelation.objects.create(
+            m3u_account=self.account,
+            movie=colliding_movie,
+            category=self.movie_category,
+            stream_id="colliding-movie",
+            last_advanced_refresh=timezone.now(),
+            custom_properties={"detailed_fetched": True},
+        )
+        self.assertEqual(
+            self._vod_streams(category_id=RECORDING_VOD_CATEGORY_ID), []
+        )
+        info = xc_get_vod_info(
+            self.factory.get("/player_api.php"), self.user, self.recording_stream_id
+        )
+        self.assertEqual(info["movie_data"]["stream_id"], colliding_movie.id)
+        self.assertEqual(info["movie_data"]["name"], "Colliding movie")
+
+    def test_reserved_category_collision_preserves_ordinary_category(self):
+        category = VODCategory.objects.create(
+            id=int(RECORDING_VOD_CATEGORY_ID), name="Provider Recordings", category_type="movie"
+        )
+        movie = Movie.objects.create(name="Provider recording movie")
+        M3UMovieRelation.objects.create(
+            m3u_account=self.account,
+            movie=movie,
+            category=category,
+            stream_id="provider-recording",
+        )
+        M3UVODCategoryRelation.objects.create(
+            m3u_account=self.account, category=category, enabled=True
+        )
+        categories = [
+            row for row in xc_get_vod_categories(self.user)
+            if row["category_id"] == RECORDING_VOD_CATEGORY_ID
+        ]
+        self.assertEqual(categories, [{
+            "category_id": RECORDING_VOD_CATEGORY_ID,
+            "category_name": "Provider Recordings",
+            "parent_id": 0,
+        }])
+        self.assertEqual(
+            [
+                row["stream_id"]
+                for row in self._vod_streams(category_id=RECORDING_VOD_CATEGORY_ID)
+            ],
+            [movie.id],
+        )
 
     def test_server_info_uses_forwarded_origin_only_for_trusted_proxy(self):
         request = self.factory.get(
@@ -355,12 +498,41 @@ class XcConfiguredCategoryTests(TestCase):
             xc_get_vod_streams(self.factory.get("/"), self.user, str(category.id)), []
         )
 
+    def test_unconfigured_movie_category_is_hidden_from_discovery_and_lists(self):
+        category = VODCategory.objects.create(name="Unconfigured Movies", category_type="movie")
+        movie = self._movie("Unconfigured movie", category)
+        self.assertNotIn(
+            category.id, [int(row["category_id"]) for row in xc_get_vod_categories(self.user)]
+        )
+        self.assertNotIn(
+            movie.id,
+            [row["stream_id"] for row in xc_get_vod_streams(self.factory.get("/"), self.user)],
+        )
+        self.assertEqual(
+            xc_get_vod_streams(self.factory.get("/"), self.user, str(category.id)), []
+        )
+
     def test_disabled_series_category_is_hidden_from_discovery_and_lists(self):
         category = VODCategory.objects.create(name="Disabled Series", category_type="series")
         relation = self._series("Disabled series", category)
         M3UVODCategoryRelation.objects.create(
             m3u_account=self.account, category=category, enabled=False
         )
+        self.assertNotIn(
+            category.id,
+            [int(row["category_id"]) for row in xc_get_series_categories(self.user)],
+        )
+        self.assertNotIn(
+            relation.id,
+            [row["series_id"] for row in xc_get_series(self.factory.get("/"), self.user)],
+        )
+        self.assertEqual(
+            xc_get_series(self.factory.get("/"), self.user, str(category.id)), []
+        )
+
+    def test_unconfigured_series_category_is_hidden_from_discovery_and_lists(self):
+        category = VODCategory.objects.create(name="Unconfigured Series", category_type="series")
+        relation = self._series("Unconfigured series", category)
         self.assertNotIn(
             category.id,
             [int(row["category_id"]) for row in xc_get_series_categories(self.user)],
@@ -392,6 +564,58 @@ class XcConfiguredCategoryTests(TestCase):
         ]
         self.assertNotIn(hidden.id, stream_ids)
         self.assertIn(visible.id, stream_ids)
+
+    def test_shared_content_uses_enabled_account_despite_lower_priority(self):
+        other = M3UAccount.objects.create(
+            name=f"lower-{uuid4().hex[:8]}",
+            server_url="http://lower.test",
+            is_active=True,
+            priority=0,
+        )
+        self.account.priority = 10
+        self.account.save(update_fields=["priority"])
+        movie_category = VODCategory.objects.create(name="Shared Movies", category_type="movie")
+        series_category = VODCategory.objects.create(name="Shared Series", category_type="series")
+        movie = Movie.objects.create(name="Shared movie")
+        high_movie = M3UMovieRelation.objects.create(
+            m3u_account=self.account, movie=movie, category=movie_category, stream_id="high-disabled"
+        )
+        low_movie = M3UMovieRelation.objects.create(
+            m3u_account=other, movie=movie, category=movie_category, stream_id="low-enabled"
+        )
+        series = Series.objects.create(name="Shared series")
+        high_series = M3USeriesRelation.objects.create(
+            m3u_account=self.account, series=series, category=series_category,
+            external_series_id="high-disabled",
+        )
+        low_series = M3USeriesRelation.objects.create(
+            m3u_account=other, series=series, category=series_category,
+            external_series_id="low-enabled",
+        )
+        for account, category, enabled in (
+            (self.account, movie_category, False),
+            (other, movie_category, True),
+            (self.account, series_category, False),
+            (other, series_category, True),
+        ):
+            M3UVODCategoryRelation.objects.create(
+                m3u_account=account, category=category, enabled=enabled
+            )
+
+        self.assertIn(movie_category.id, [
+            int(row["category_id"]) for row in xc_get_vod_categories(self.user)
+        ])
+        self.assertIn(series_category.id, [
+            int(row["category_id"]) for row in xc_get_series_categories(self.user)
+        ])
+        for category_id in (None, str(movie_category.id)):
+            rows = xc_get_vod_streams(self.factory.get("/"), self.user, category_id)
+            self.assertEqual([row["stream_id"] for row in rows], [movie.id])
+        for category_id in (None, str(series_category.id)):
+            rows = xc_get_series(self.factory.get("/"), self.user, category_id)
+            self.assertEqual([row["series_id"] for row in rows], [low_series.id])
+        self.assertNotEqual(high_movie.id, low_movie.id)
+        self.assertNotEqual(high_series.id, low_series.id)
 
     def test_no_language_prefix_is_hardcoded_when_category_is_enabled(self):
         movie_category = VODCategory.objects.create(name="|AR| Movies", category_type="movie")

@@ -1210,46 +1210,30 @@ RECORDING_VOD_MAX_RECORDING_ID = (
 
 
 def _xc_filter_enabled_vod_categories(queryset):
-    """Honor configured category state for the row's own M3U account.
-
-    Legacy/imported rows without a configuration relation retain v0.30's
-    existing visibility; an explicit disabled relation hides them.
-    """
+    """Require an enabled category relation for the row's own M3U account."""
     from apps.vod.models import M3UVODCategoryRelation
 
-    configured = M3UVODCategoryRelation.objects.filter(
-        m3u_account_id=OuterRef("m3u_account_id"),
-        category_id=OuterRef("category_id"),
-    )
     enabled = M3UVODCategoryRelation.objects.filter(
         m3u_account_id=OuterRef("m3u_account_id"),
         category_id=OuterRef("category_id"),
         enabled=True,
     )
-    return queryset.annotate(
-        _xc_category_configured=Exists(configured),
-        _xc_category_enabled=Exists(enabled),
-    ).filter(
-        Q(category_id__isnull=True)
-        | Q(_xc_category_configured=False)
-        | Q(_xc_category_enabled=True)
+    return queryset.annotate(_xc_category_enabled=Exists(enabled)).filter(
+        _xc_category_enabled=True
     )
 
 
 def _xc_filter_discoverable_categories(queryset, account_path):
-    """Apply matching-account category configuration to discovery joins."""
+    """Require a matching-account enabled relation for category discovery."""
     from apps.vod.models import M3UVODCategoryRelation
 
-    configured = M3UVODCategoryRelation.objects.filter(
+    enabled = M3UVODCategoryRelation.objects.filter(
         category_id=OuterRef("pk"),
         m3u_account_id=OuterRef(account_path),
+        enabled=True,
     )
-    enabled = configured.filter(enabled=True)
-    return queryset.annotate(
-        _xc_category_configured=Exists(configured),
-        _xc_category_enabled=Exists(enabled),
-    ).filter(
-        Q(_xc_category_configured=False) | Q(_xc_category_enabled=True)
+    return queryset.annotate(_xc_category_enabled=Exists(enabled)).filter(
+        _xc_category_enabled=True
     )
 
 
@@ -1282,9 +1266,13 @@ def _xc_completed_recordings_for_user(user):
     """Return completed, playable recordings under XC's least-privilege gates."""
     from apps.channels.dvr_access import is_dvr_view_enabled, recordings_queryset_for_user
     from apps.channels.models import Recording
-    from apps.vod.models import Movie
+    from apps.vod.models import Movie, VODCategory
 
     if not is_vod_movies_enabled(user=user) or not is_dvr_view_enabled(user=user):
+        return []
+    # Existing provider categories own their numeric namespace. Do not overlay
+    # the synthetic recordings category when its reserved ID is occupied.
+    if VODCategory.objects.filter(pk=int(RECORDING_VOD_CATEGORY_ID)).exists():
         return []
     queryset = Recording.objects.filter(
         custom_properties__status="completed",
@@ -1343,6 +1331,8 @@ def _xc_get_available_recording(user, stream_id):
 def _xc_recording_row(recording, num):
     cp = recording.custom_properties or {}
     path = _xc_recording_file(recording)
+    if not path:
+        return None
     title = cp.get("title") or cp.get("name") or recording.channel.name
     extension = os.path.splitext(path)[1].lstrip(".") or "mkv"
     return {
@@ -1396,16 +1386,32 @@ def serve_xc_recording_file(request, recording):
     ).replace('"', "").replace("\r", "").replace("\n", "")
     range_header = request.META.get("HTTP_RANGE", "").strip()
 
-    if range_header.startswith("bytes="):
+    if range_header:
         try:
+            if not range_header.startswith("bytes="):
+                raise ValueError
             range_spec = range_header.split("=", 1)[1]
             if "," in range_spec:
                 raise ValueError
             start_str, end_str = range_spec.split("-", 1)
-            start = int(start_str) if start_str else 0
-            end = int(end_str) if end_str else file_size - 1
-            start = max(0, start)
-            end = min(file_size - 1, end)
+            if not start_str and not end_str:
+                raise ValueError
+            if start_str and not start_str.isdecimal():
+                raise ValueError
+            if end_str and not end_str.isdecimal():
+                raise ValueError
+            if not start_str:
+                suffix_length = int(end_str)
+                if suffix_length <= 0:
+                    raise ValueError
+                start = max(0, file_size - suffix_length)
+                end = file_size - 1
+            else:
+                start = int(start_str)
+                if start >= file_size:
+                    raise ValueError
+                end = int(end_str) if end_str else file_size - 1
+                end = min(file_size - 1, end)
             if start > end:
                 raise ValueError
         except (TypeError, ValueError):
@@ -1479,10 +1485,14 @@ def xc_get_vod_streams(request, user, category_id=None):
         return []
 
     if category_id == RECORDING_VOD_CATEGORY_ID:
-        return [
-            _xc_recording_row(recording, num)
-            for num, recording in enumerate(_xc_completed_recordings_for_user(user), 1)
-        ]
+        from apps.vod.models import VODCategory
+
+        if not VODCategory.objects.filter(pk=int(RECORDING_VOD_CATEGORY_ID)).exists():
+            return [
+                row for num, recording in enumerate(
+                    _xc_completed_recordings_for_user(user), 1
+                ) if (row := _xc_recording_row(recording, num)) is not None
+            ]
 
     from apps.vod.models import M3UMovieRelation
 
@@ -1553,10 +1563,11 @@ def xc_get_vod_streams(request, user, category_id=None):
 
     if not requested_category_id:
         streams.extend(
-            _xc_recording_row(recording, num)
+            row
             for num, recording in enumerate(
                 _xc_completed_recordings_for_user(user), len(streams) + 1
             )
+            if (row := _xc_recording_row(recording, num)) is not None
         )
     return streams
 
@@ -1935,6 +1946,8 @@ def xc_get_vod_info(request, user, vod_id):
     recording = _xc_get_available_recording(user, vod_id)
     if recording is not None:
         row = _xc_recording_row(recording, 1)
+        if row is None:
+            raise Http404()
         return {
             "info": {
                 "name": row["name"],

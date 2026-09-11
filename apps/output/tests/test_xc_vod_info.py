@@ -6,7 +6,13 @@ from django.utils import timezone
 
 from apps.m3u.models import M3UAccount
 from apps.output.views import xc_get_vod_info
-from apps.vod.models import M3UMovieRelation, Movie, VODLogo
+from apps.vod.models import (
+    M3UMovieRelation,
+    M3UVODCategoryRelation,
+    Movie,
+    VODCategory,
+    VODLogo,
+)
 
 User = get_user_model()
 
@@ -28,10 +34,15 @@ class XCGetVodInfoArtworkTests(TestCase):
             priority=1,
             custom_properties={'enable_vod': True},
         )
+        self.category = VODCategory.objects.create(name='Movies', category_type='movie')
+        M3UVODCategoryRelation.objects.create(
+            m3u_account=self.account, category=self.category, enabled=True
+        )
         self.movie = Movie.objects.create(name='Solo Movie', year=2020)
         self.relation = M3UMovieRelation.objects.create(
             m3u_account=self.account,
             movie=self.movie,
+            category=self.category,
             stream_id='m-1',
             last_advanced_refresh=timezone.now(),
             custom_properties={'detailed_fetched': True},
