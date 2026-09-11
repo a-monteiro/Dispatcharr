@@ -951,7 +951,8 @@ class MultiWorkerVODConnectionManager:
 
     def stream_content_with_session(self, session_id, content_obj, stream_url, m3u_profile,
                                   client_ip, client_user_agent, request,
-                                  utc_start=None, utc_end=None, offset=None, range_header=None, user=None):
+                                  utc_start=None, utc_end=None, offset=None, range_header=None,
+                                  user=None, required_m3u_profile_id=None):
         """Stream content with Redis-backed persistent connection"""
 
         # Generate client ID
@@ -976,7 +977,8 @@ class MultiWorkerVODConnectionManager:
                 client_user_agent=client_user_agent,
                 utc_start=utc_start,
                 utc_end=utc_end,
-                offset=offset
+                offset=offset,
+                required_m3u_profile_id=required_m3u_profile_id,
             )
 
             # Use matching session if found, otherwise use the provided session_id
@@ -1002,6 +1004,22 @@ class MultiWorkerVODConnectionManager:
 
             # Check if connection exists, create if not
             existing_state = redis_connection._get_connection_state()
+            if (
+                existing_state
+                and required_m3u_profile_id is not None
+                and str(existing_state.m3u_profile_id) != str(required_m3u_profile_id)
+            ):
+                if matching_session_id:
+                    # The state may have changed after the idle scan. Undo the
+                    # temporary reservation before rejecting the stale match.
+                    redis_connection.decrement_active_streams()
+                logger.warning(
+                    "[%s] Refusing session profile %s; selected eligible profile is %s",
+                    client_id,
+                    existing_state.m3u_profile_id,
+                    required_m3u_profile_id,
+                )
+                return HttpResponse("Session provider is no longer eligible", status=409)
             if not existing_state:
                 logger.info(f"[{client_id}] Worker {self.worker_id} - Creating new Redis-backed connection")
 
@@ -1657,7 +1675,8 @@ class MultiWorkerVODConnectionManager:
 
     def find_matching_idle_session(self, content_type: str, content_uuid: str,
                                  client_ip: str, client_user_agent: str,
-                                 utc_start=None, utc_end=None, offset=None) -> Optional[str]:
+                                 utc_start=None, utc_end=None, offset=None,
+                                 required_m3u_profile_id=None) -> Optional[str]:
         """Find existing Redis-backed session that matches criteria using consolidated connection state"""
         if not self.redis_client:
             return None
@@ -1687,6 +1706,11 @@ class MultiWorkerVODConnectionManager:
 
                         if stored_content_type != content_type or stored_content_uuid != content_uuid:
                             continue
+
+                        if required_m3u_profile_id is not None:
+                            stored_profile_id = connection_data.get('m3u_profile_id', '')
+                            if str(stored_profile_id) != str(required_m3u_profile_id):
+                                continue
 
                         # Extract session ID
                         session_id = key.replace('vod_persistent_connection:', '')

@@ -73,6 +73,7 @@ def _find_idle_vod_session(
     utc_end=None,
     offset=None,
     enforce_xc_category=False,
+    required_m3u_profile_id=None,
 ):
     """
     Return an idle Redis session_id matching this viewer/content, or None.
@@ -98,6 +99,7 @@ def _find_idle_vod_session(
             utc_start=utc_start,
             utc_end=utc_end,
             offset=offset,
+            required_m3u_profile_id=required_m3u_profile_id,
         )
     except Exception as e:
         logger.warning("[VOD-SESSION] Idle session match failed: %s", e)
@@ -770,6 +772,28 @@ def stream_vod(
         # as before, with no extra Redis lookup on this path.
         if not session_id:
             if CoreSettings.is_default_stream_profile_redirect():
+                selected = None
+                required_m3u_profile_id = None
+                if enforce_xc_category:
+                    # XC reuse must be bound to the server-selected eligible
+                    # provider profile, not merely the shared content UUID.
+                    selected = _select_vod_stream(
+                        content_type,
+                        content_id,
+                        preferred_m3u_account_id,
+                        preferred_stream_id,
+                        profile_id,
+                        enforce_xc_category=True,
+                    )
+                    if not selected:
+                        logger.error(
+                            "[VOD-REDIRECT] No eligible provider URL for %s %s",
+                            content_type,
+                            content_id,
+                        )
+                        return HttpResponse("No available stream", status=503)
+                    required_m3u_profile_id = selected["m3u_profile"].id
+
                 # A reconnect/retry for content we're already proxying should
                 # keep using that session rather than hopping to the provider,
                 # so an idle match wins over Redirect and adopts that session
@@ -786,6 +810,7 @@ def stream_vod(
                     utc_end=utc_end,
                     offset=offset,
                     enforce_xc_category=enforce_xc_category,
+                    required_m3u_profile_id=required_m3u_profile_id,
                 )
                 if matched_session_id:
                     logger.info(
@@ -798,14 +823,15 @@ def stream_vod(
 
                 # 301 to provider (no session mint, no slot hold, no probe).
                 # Capacity still gates provider selection.
-                selected = _select_vod_stream(
-                    content_type,
-                    content_id,
-                    preferred_m3u_account_id,
-                    preferred_stream_id,
-                    profile_id,
-                    enforce_xc_category=enforce_xc_category,
-                )
+                if selected is None:
+                    selected = _select_vod_stream(
+                        content_type,
+                        content_id,
+                        preferred_m3u_account_id,
+                        preferred_stream_id,
+                        profile_id,
+                        enforce_xc_category=enforce_xc_category,
+                    )
                 if not selected:
                     logger.error(
                         "[VOD-REDIRECT] No provider URL for %s %s",
@@ -899,6 +925,7 @@ def stream_vod(
             offset=offset,
             range_header=range_header,
             user=user,
+            required_m3u_profile_id=(m3u_profile.id if enforce_xc_category else None),
         )
 
         logger.info(f"[VOD-SUCCESS] Stream response created successfully, type: {type(response)}")
