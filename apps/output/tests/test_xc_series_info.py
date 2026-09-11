@@ -2,6 +2,7 @@
 
 from django.contrib.auth import get_user_model
 from django.db import connection
+from django.http import Http404
 from django.test import RequestFactory, TestCase
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
@@ -12,7 +13,9 @@ from apps.vod.models import (
     Episode,
     M3UEpisodeRelation,
     M3USeriesRelation,
+    M3UVODCategoryRelation,
     Series,
+    VODCategory,
 )
 
 User = get_user_model()
@@ -46,10 +49,24 @@ class XCGetSeriesInfoTests(TestCase):
             custom_properties={'enable_vod': True},
         )
         self.series = Series.objects.create(name='Shared Show', year=1989)
+        self.category = VODCategory.objects.create(
+            name='Shared Series Category', category_type='series'
+        )
+        self.category_relation_a = M3UVODCategoryRelation.objects.create(
+            m3u_account=self.account,
+            category=self.category,
+            enabled=True,
+        )
+        self.category_relation_b = M3UVODCategoryRelation.objects.create(
+            m3u_account=self.other_account,
+            category=self.category,
+            enabled=True,
+        )
 
         self.relation_a = M3USeriesRelation.objects.create(
             m3u_account=self.account,
             series=self.series,
+            category=self.category,
             external_series_id='100',
             last_episode_refresh=timezone.now(),
             custom_properties={'episodes_fetched': True, 'detailed_fetched': True},
@@ -57,6 +74,7 @@ class XCGetSeriesInfoTests(TestCase):
         self.relation_b = M3USeriesRelation.objects.create(
             m3u_account=self.other_account,
             series=self.series,
+            category=self.category,
             external_series_id='200',
             last_episode_refresh=timezone.now(),
             custom_properties={'episodes_fetched': True, 'detailed_fetched': True},
@@ -106,6 +124,25 @@ class XCGetSeriesInfoTests(TestCase):
     def test_prefers_higher_priority_account_stream_metadata(self):
         info = self._info(self.relation_a.id)
         self.assertEqual(info['episodes'][1][0]['container_extension'], 'mp4')
+
+    def test_disabled_own_account_category_denies_direct_info(self):
+        self.category_relation_a.enabled = False
+        self.category_relation_a.save(update_fields=['enabled'])
+
+        with self.assertRaises(Http404):
+            self._info(self.relation_a.id)
+
+    def test_unconfigured_own_account_category_denies_direct_info(self):
+        self.category_relation_a.delete()
+
+        with self.assertRaises(Http404):
+            self._info(self.relation_a.id)
+
+    def test_enabled_same_account_category_allows_direct_info(self):
+        self.category_relation_b.enabled = False
+        self.category_relation_b.save(update_fields=['enabled'])
+
+        self.assertEqual(self._info(self.relation_a.id)['info']['name'], 'Shared Show')
 
     def test_episode_artwork_prefers_higher_priority_relation(self):
         self.s1e1.custom_properties = {

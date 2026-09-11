@@ -1685,7 +1685,9 @@ def xc_get_series_info(request, user, series_id):
     filters = {"id": series_id, "m3u_account__is_active": True}
 
     try:
-        series_relation = M3USeriesRelation.objects.select_related('series', 'series__logo').get(**filters)
+        series_relation = _xc_filter_enabled_vod_categories(
+            M3USeriesRelation.objects.select_related('series', 'series__logo')
+        ).get(**filters)
         series = series_relation.series
     except M3USeriesRelation.DoesNotExist:
         raise Http404()
