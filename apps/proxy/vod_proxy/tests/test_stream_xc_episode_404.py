@@ -60,6 +60,7 @@ class TestStreamXcEpisodeMissingRelation(SimpleTestCase):
 
             stream_vod_mock.assert_called_once()
             self.assertEqual(stream_vod_mock.call_args[0][2], 'real-uuid')
+            self.assertIs(stream_vod_mock.call_args.kwargs['enforce_xc_category'], True)
             self.assertEqual(result.content, b'STREAMED')
 
 

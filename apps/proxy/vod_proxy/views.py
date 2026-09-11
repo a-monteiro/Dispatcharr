@@ -9,6 +9,7 @@ import logging
 import requests
 from urllib.parse import urlencode
 from django.db import close_old_connections
+from django.db.models import Exists, F, OuterRef
 from django.http import JsonResponse, Http404, HttpResponse, HttpResponseRedirect
 from django.shortcuts import get_object_or_404
 from django.views.decorators.csrf import csrf_exempt
@@ -71,6 +72,7 @@ def _find_idle_vod_session(
     utc_start=None,
     utc_end=None,
     offset=None,
+    enforce_xc_category=False,
 ):
     """
     Return an idle Redis session_id matching this viewer/content, or None.
@@ -80,7 +82,8 @@ def _find_idle_vod_session(
     a new provider hop.
     """
     content_obj, _relation, _candidates = _get_content_and_relation(
-        content_type, content_id, preferred_m3u_account_id, preferred_stream_id
+        content_type, content_id, preferred_m3u_account_id, preferred_stream_id,
+        enforce_xc_category=enforce_xc_category,
     )
     if not content_obj:
         return None
@@ -151,6 +154,7 @@ def _select_vod_stream(
     preferred_stream_id=None,
     profile_id=None,
     session_id=None,
+    enforce_xc_category=False,
 ):
     """
     Resolve content to a provider URL and M3U profile.
@@ -163,7 +167,8 @@ def _select_vod_stream(
     and final_stream_url; or None when nothing usable is found.
     """
     content_obj, relation, candidates = _get_content_and_relation(
-        content_type, content_id, preferred_m3u_account_id, preferred_stream_id
+        content_type, content_id, preferred_m3u_account_id, preferred_stream_id,
+        enforce_xc_category=enforce_xc_category,
     )
     if not content_obj or not relation:
         return None
@@ -219,7 +224,37 @@ def _select_vod_stream(
     return None
 
 
-def _get_content_and_relation(content_type, content_id, preferred_m3u_account_id=None, preferred_stream_id=None):
+def _filter_xc_enabled_relations(queryset, content_type):
+    """Keep relations whose category is enabled for that same provider."""
+    from apps.vod.models import M3UVODCategoryRelation
+
+    if content_type == 'movie':
+        category_field = 'category_id'
+    elif content_type == 'episode':
+        queryset = queryset.filter(
+            series_relation__m3u_account_id=F('m3u_account_id')
+        )
+        category_field = 'series_relation__category_id'
+    else:
+        return queryset
+
+    enabled = M3UVODCategoryRelation.objects.filter(
+        m3u_account_id=OuterRef('m3u_account_id'),
+        category_id=OuterRef(category_field),
+        enabled=True,
+    )
+    return queryset.annotate(_xc_category_enabled=Exists(enabled)).filter(
+        _xc_category_enabled=True
+    )
+
+
+def _get_content_and_relation(
+    content_type,
+    content_id,
+    preferred_m3u_account_id=None,
+    preferred_stream_id=None,
+    enforce_xc_category=False,
+):
     """Get the content object and its M3U relation"""
     try:
         logger.info(f"[CONTENT-LOOKUP] Looking up {content_type} with UUID {content_id}")
@@ -274,12 +309,14 @@ def _get_content_and_relation(content_type, content_id, preferred_m3u_account_id
                 )
             logger.info(f"[CONTENT-FOUND] Movie: {content_obj.name} (ID: {content_obj.id})")
 
-            # Materialise the active relations once (single DB hit), ordered by
-            # priority. Selection below is done in memory, and the full ordered
-            # list is returned so the caller can fail over without re-querying.
+            # Materialise the active eligible relations once, ordered by priority.
+            candidate_qs = content_obj.m3u_relations.filter(
+                m3u_account__is_active=True
+            )
+            if enforce_xc_category:
+                candidate_qs = _filter_xc_enabled_relations(candidate_qs, 'movie')
             candidates = list(
-                content_obj.m3u_relations
-                .filter(m3u_account__is_active=True)
+                candidate_qs
                 .select_related('m3u_account__user_agent')
                 .order_by('-m3u_account__priority', 'id')
             )
@@ -349,12 +386,14 @@ def _get_content_and_relation(content_type, content_id, preferred_m3u_account_id
                 )
             logger.info(f"[CONTENT-FOUND] Episode: {content_obj.name} (ID: {content_obj.id}, Series: {content_obj.series.name})")
 
-            # Materialise the active relations once (single DB hit), ordered by
-            # priority. Selection below is done in memory, and the full ordered
-            # list is returned so the caller can fail over without re-querying.
+            # Materialise the active eligible relations once, ordered by priority.
+            candidate_qs = content_obj.m3u_relations.filter(
+                m3u_account__is_active=True
+            )
+            if enforce_xc_category:
+                candidate_qs = _filter_xc_enabled_relations(candidate_qs, 'episode')
             candidates = list(
-                content_obj.m3u_relations
-                .filter(m3u_account__is_active=True)
+                candidate_qs
                 .select_related('m3u_account__user_agent')
                 .order_by('-m3u_account__priority', 'id')
             )
@@ -628,7 +667,10 @@ def _vod_playback_allowed(content_type, user):
 @api_view(["GET"])
 @authentication_classes([JWTAuthentication, ApiKeyAuthentication, QueryParamJWTAuthentication])
 @permission_classes([AllowAny])
-def stream_vod(request, content_type, content_id, session_id=None, profile_id=None, user=None):
+def stream_vod(
+    request, content_type, content_id, session_id=None, profile_id=None, user=None,
+    enforce_xc_category=False,
+):
     """
     Stream VOD content (movies or series episodes) with session-based connection reuse
 
@@ -743,6 +785,7 @@ def stream_vod(request, content_type, content_id, session_id=None, profile_id=No
                     utc_start=utc_start,
                     utc_end=utc_end,
                     offset=offset,
+                    enforce_xc_category=enforce_xc_category,
                 )
                 if matched_session_id:
                     logger.info(
@@ -761,6 +804,7 @@ def stream_vod(request, content_type, content_id, session_id=None, profile_id=No
                     preferred_m3u_account_id,
                     preferred_stream_id,
                     profile_id,
+                    enforce_xc_category=enforce_xc_category,
                 )
                 if not selected:
                     logger.error(
@@ -810,6 +854,7 @@ def stream_vod(request, content_type, content_id, session_id=None, profile_id=No
             preferred_stream_id,
             profile_id,
             session_id,
+            enforce_xc_category=enforce_xc_category,
         )
         if not selected:
             logger.error(
@@ -1453,7 +1498,10 @@ def stream_xc_movie(request, username, password, stream_id, extension):
     except (M3UMovieRelation.DoesNotExist, M3UMovieRelation.MultipleObjectsReturned):
         return JsonResponse({"error": "Movie not found"}, status=404)
 
-    return stream_vod(request._request, 'movie', movie_relation.movie.uuid, session_id, profile_id, user)
+    return stream_vod(
+        request._request, 'movie', movie_relation.movie.uuid, session_id, profile_id,
+        user, enforce_xc_category=True,
+    )
 
 @api_view(["GET"])
 @permission_classes([AllowAny])
@@ -1499,4 +1547,7 @@ def stream_xc_episode(request, username, password, stream_id, extension):
     if not episode_relation:
         return JsonResponse({"error": "Episode not found"}, status=404)
 
-    return stream_vod(request._request, 'episode', episode_relation.episode.uuid, session_id, profile_id, user)
+    return stream_vod(
+        request._request, 'episode', episode_relation.episode.uuid, session_id,
+        profile_id, user, enforce_xc_category=True,
+    )

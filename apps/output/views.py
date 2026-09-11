@@ -4,7 +4,7 @@ from django.urls import reverse
 from apps.channels.models import Channel, ChannelProfile, ChannelGroup, Stream
 from apps.channels.utils import format_channel_number, is_catchup_enabled
 from apps.vod.utils import is_vod_movies_enabled, is_vod_series_enabled
-from django.db.models import Exists, OuterRef, Prefetch, Q
+from django.db.models import Exists, F, OuterRef, Prefetch, Q
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 from apps.epg.models import ProgramData
@@ -1717,22 +1717,19 @@ def xc_get_series_info(request, user, series_id):
     except Exception as e:
         logger.error(f"Error refreshing series data for relation {series_relation.id}: {str(e)}")
 
-    # Include episodes from any active provider for this shared Series (XC clients
-    # see a unified catalog). Prefer the highest-priority account's stream metadata.
+    # Unified XC metadata may only use providers whose own category is enabled.
     from apps.vod.models import Episode, M3UEpisodeRelation
 
-    episodes = list(
-        Episode.objects.filter(
-            series=series,
-            m3u_relations__m3u_account__is_active=True,
-        ).distinct().order_by('season_number', 'episode_number')
-    )
-
     relations_by_episode_id = {}
-    for rel in M3UEpisodeRelation.objects.filter(
-        episode_id__in=[ep.id for ep in episodes],
-        m3u_account__is_active=True,
-    ).select_related('m3u_account').only(
+    eligible_relations = _xc_filter_enabled_vod_categories(
+        M3UEpisodeRelation.objects.filter(
+            episode__series=series,
+            m3u_account__is_active=True,
+            series_relation__m3u_account_id=F('m3u_account_id'),
+        ),
+        category_field='series_relation__category_id',
+    )
+    for rel in eligible_relations.select_related('m3u_account').only(
         'episode_id',
         'container_extension',
         'created_at',
@@ -1742,6 +1739,13 @@ def xc_get_series_info(request, user, series_id):
         # First row per episode wins due to priority/id ordering.
         if rel.episode_id not in relations_by_episode_id:
             relations_by_episode_id[rel.episode_id] = rel
+
+    episodes = list(
+        Episode.objects.filter(
+            series=series,
+            id__in=relations_by_episode_id,
+        ).order_by('season_number', 'episode_number')
+    )
 
     # Group episodes by season
     seasons = {}

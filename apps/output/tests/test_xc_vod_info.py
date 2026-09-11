@@ -101,3 +101,25 @@ class XCGetVodInfoArtworkTests(TestCase):
         self.assertIn(f'/{logo.id}/', info['cover_big'])
         self.assertEqual(info['cover_big'], info['movie_image'])
         self.assertEqual(info['cover'], info['movie_image'])
+
+    def test_disabled_higher_priority_provider_cannot_supply_metadata(self):
+        disabled_account = M3UAccount.objects.create(
+            name='Provider B', server_url='http://b.example.com', username='b',
+            password='b', account_type=M3UAccount.Types.XC, is_active=True,
+            priority=10,
+        )
+        M3UVODCategoryRelation.objects.create(
+            m3u_account=disabled_account, category=self.category, enabled=False,
+        )
+        M3UMovieRelation.objects.create(
+            m3u_account=disabled_account, movie=self.movie, category=self.category,
+            stream_id='m-b', last_advanced_refresh=timezone.now(),
+            custom_properties={
+                'detailed_fetched': True,
+                'detailed_info': {'name': 'Disabled Provider Title'},
+            },
+        )
+
+        info = self._info()
+
+        self.assertEqual(info['info']['name'], 'Solo Movie')

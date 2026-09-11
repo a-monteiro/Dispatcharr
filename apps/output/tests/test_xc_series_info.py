@@ -125,6 +125,15 @@ class XCGetSeriesInfoTests(TestCase):
         info = self._info(self.relation_a.id)
         self.assertEqual(info['episodes'][1][0]['container_extension'], 'mp4')
 
+    def test_disabled_provider_episodes_and_metadata_are_excluded(self):
+        self.category_relation_b.enabled = False
+        self.category_relation_b.save(update_fields=['enabled'])
+
+        info = self._info(self.relation_a.id)
+
+        self.assertNotIn(0, info['episodes'])
+        self.assertEqual(info['episodes'][1][0]['container_extension'], 'mkv')
+
     def test_disabled_own_account_category_denies_direct_info(self):
         self.category_relation_a.enabled = False
         self.category_relation_a.save(update_fields=['enabled'])
