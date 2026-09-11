@@ -1209,13 +1209,13 @@ RECORDING_VOD_MAX_RECORDING_ID = (
 )
 
 
-def _xc_filter_enabled_vod_categories(queryset):
+def _xc_filter_enabled_vod_categories(queryset, category_field="category_id"):
     """Require an enabled category relation for the row's own M3U account."""
     from apps.vod.models import M3UVODCategoryRelation
 
     enabled = M3UVODCategoryRelation.objects.filter(
         m3u_account_id=OuterRef("m3u_account_id"),
-        category_id=OuterRef("category_id"),
+        category_id=OuterRef(category_field),
         enabled=True,
     )
     return queryset.annotate(_xc_category_enabled=Exists(enabled)).filter(

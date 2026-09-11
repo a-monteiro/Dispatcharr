@@ -1482,10 +1482,20 @@ def stream_xc_episode(request, username, password, stream_id, extension):
     if not is_vod_series_enabled(user=user):
         return JsonResponse({"error": "Forbidden"}, status=403)
 
-    # Users with series access get episodes from all active M3U accounts
-    filters = {"episode_id": stream_id, "m3u_account__is_active": True}
+    from django.db.models import F
+    from apps.output.views import _xc_filter_enabled_vod_categories
 
-    episode_relation = M3UEpisodeRelation.objects.select_related('episode').filter(**filters).order_by('-m3u_account__priority', 'id').first()
+    # Users with series access get episodes from all active M3U accounts
+    filters = {
+        "episode_id": stream_id,
+        "m3u_account__is_active": True,
+        "series_relation__m3u_account_id": F("m3u_account_id"),
+    }
+
+    episode_relation = _xc_filter_enabled_vod_categories(
+        M3UEpisodeRelation.objects.select_related('episode').filter(**filters),
+        category_field="series_relation__category_id",
+    ).order_by('-m3u_account__priority', 'id').first()
     if not episode_relation:
         return JsonResponse({"error": "Episode not found"}, status=404)
 
