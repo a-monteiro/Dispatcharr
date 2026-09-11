@@ -32,7 +32,12 @@ from apps.channels.dvr_access import (
 )
 
 from core.models import CoreSettings
-from core.utils import RedisClient, safe_upload_path, resolve_safe_local_data_path
+from core.utils import (
+    RedisClient,
+    build_absolute_uri_with_port,
+    safe_upload_path,
+    resolve_safe_local_data_path,
+)
 from core.image_proxy import (
     image_fetch_failures as _logo_fetch_failures,
     serve_local_or_remote_image,
@@ -3308,7 +3313,9 @@ def _recording_auth_query_suffix(request):
 def _resolve_recording_storage_path(path):
     """Return a realpath under the configured recordings root, or None."""
     return resolve_safe_local_data_path(
-        path, allowed_roots=(settings.DISPATCHARR_RECORDINGS_ROOT,)
+        path,
+        allowed_roots=(settings.DISPATCHARR_RECORDINGS_ROOT,),
+        allow_root=False,
     )
 
 
@@ -3417,7 +3424,8 @@ class RecordingViewSet(viewsets.ModelViewSet):
         if not file_path or not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
             # Redirect to HLS if recording is still in progress
             if hls_dir and os.path.isdir(hls_dir):
-                hls_url = request.build_absolute_uri(
+                hls_url = build_absolute_uri_with_port(
+                    request,
                     f"/api/channels/recordings/{pk}/hls/index.m3u8"
                 ) + _recording_auth_query_suffix(request)
                 return HttpResponseRedirect(hls_url)
@@ -3511,7 +3519,8 @@ class RecordingViewSet(viewsets.ModelViewSet):
             # have the HLS URL bookmarked get a useful response.
             file_path = _resolve_recording_storage_path(cp.get("file_path"))
             if seg_path.endswith(".m3u8") and file_path and os.path.exists(file_path) and os.path.getsize(file_path) > 0:
-                file_url = request.build_absolute_uri(
+                file_url = build_absolute_uri_with_port(
+                    request,
                     f"/api/channels/recordings/{pk}/file/"
                 ) + _recording_auth_query_suffix(request)
                 return HttpResponseRedirect(file_url)
@@ -3529,7 +3538,8 @@ class RecordingViewSet(viewsets.ModelViewSet):
         if seg_path.endswith(".m3u8"):
             # Rewrite relative segment lines to absolute URLs through this API.
             # Propagate ?token= only for native <video> clients (see helper).
-            base_url = request.build_absolute_uri(
+            base_url = build_absolute_uri_with_port(
+                request,
                 f"/api/channels/recordings/{pk}/hls/"
             )
             auth_suffix = _recording_auth_query_suffix(request)

@@ -113,6 +113,9 @@ class RecordingStoragePathWriteTests(TestCase):
                 _resolve_recording_storage_path("/data/../etc/passwd")
             )
             self.assertIsNone(_resolve_recording_storage_path("/etc/passwd"))
+            self.assertIsNone(
+                _resolve_recording_storage_path(str(self.recordings_root))
+            )
         finally:
             target.unlink(missing_ok=True)
 
@@ -161,3 +164,91 @@ class RecordingStoragePathWriteTests(TestCase):
                 _build_output_paths(
                     channel, {"title": "Show"}, now, now + timedelta(hours=1), 322
                 )
+
+    def test_recovery_paths_reject_poisoned_custom_properties(self):
+        from apps.channels.tasks import _resolve_recovery_output_paths
+
+        outside = Path(tempfile.mkdtemp(prefix="dvr_recovery_outside_"))
+        outside_file = outside / "victim.mkv"
+        outside_file.write_bytes(b"keep")
+        outside_hls = outside / "hls"
+        outside_hls.mkdir()
+        try:
+            self.assertEqual(
+                _resolve_recovery_output_paths(
+                    {"file_path": str(outside_file), "_hls_dir": str(outside_hls)}
+                ),
+                (None, None),
+            )
+        finally:
+            shutil.rmtree(outside, ignore_errors=True)
+
+    def test_hls_segments_reject_absolute_outside_and_symlink_entries(self):
+        from apps.channels.tasks import _get_hls_segments
+
+        hls_dir = self.recordings_root / "segments"
+        hls_dir.mkdir()
+        good = hls_dir / "seg_00001.ts"
+        good.write_bytes(b"good")
+        outside = Path(tempfile.mkdtemp(prefix="dvr_segment_outside_"))
+        victim = outside / "victim.ts"
+        victim.write_bytes(b"outside")
+        (hls_dir / "escape.ts").symlink_to(victim)
+        playlist = hls_dir / "index.m3u8"
+        playlist.write_text(
+            "#EXTM3U\n"
+            "seg_00001.ts\n"
+            f"{victim}\n"
+            "../../victim.ts\n"
+            "escape.ts\n",
+            encoding="utf-8",
+        )
+        try:
+            self.assertEqual(_get_hls_segments(str(playlist), str(hls_dir)), [str(good.resolve())])
+        finally:
+            shutil.rmtree(outside, ignore_errors=True)
+
+    def test_hls_segments_reject_playlist_and_root_outside_recordings_jail(self):
+        from apps.channels.tasks import _get_hls_segments
+
+        outside = Path(tempfile.mkdtemp(prefix="dvr_playlist_outside_"))
+        segment = outside / "seg_00001.ts"
+        segment.write_bytes(b"outside")
+        playlist = outside / "index.m3u8"
+        playlist.write_text("#EXTM3U\nseg_00001.ts\n", encoding="utf-8")
+        linked_playlist = self.recordings_root / "linked.m3u8"
+        linked_playlist.symlink_to(playlist)
+        try:
+            self.assertEqual(_get_hls_segments(str(playlist), str(outside)), [])
+            self.assertEqual(
+                _get_hls_segments(str(linked_playlist), str(self.recordings_root)), []
+            )
+        finally:
+            linked_playlist.unlink(missing_ok=True)
+            shutil.rmtree(outside, ignore_errors=True)
+
+    def test_artifact_cleanup_never_deletes_outside_recordings_jail(self):
+        from apps.channels.tasks import _remove_recording_artifacts
+
+        safe_file = self.recordings_root / "safe-delete.mkv"
+        safe_file.write_bytes(b"safe")
+        safe_hls = self.recordings_root / "safe-delete-hls"
+        safe_hls.mkdir()
+        outside = Path(tempfile.mkdtemp(prefix="dvr_delete_outside_"))
+        victim = outside / "victim.mkv"
+        victim.write_bytes(b"keep")
+        victim_dir = outside / "keep-hls"
+        victim_dir.mkdir()
+        try:
+            _remove_recording_artifacts(str(victim_dir), str(victim))
+            self.assertTrue(victim.exists())
+            self.assertTrue(victim_dir.exists())
+
+            _remove_recording_artifacts(str(self.recordings_root), None)
+            self.assertTrue(self.recordings_root.exists())
+
+            _remove_recording_artifacts(str(safe_hls), str(safe_file))
+            self.assertFalse(safe_file.exists())
+            self.assertFalse(safe_hls.exists())
+        finally:
+            shutil.rmtree(outside, ignore_errors=True)

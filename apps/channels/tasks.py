@@ -30,7 +30,7 @@ from apps.channels.epg_matching import (
 from apps.channels.models import Channel
 from apps.epg.models import EPGData
 from core.models import CoreSettings
-from core.utils import acquire_task_lock, release_task_lock
+from core.utils import acquire_task_lock, release_task_lock, resolve_safe_local_data_path
 
 from django.db import InterfaceError, OperationalError, close_old_connections
 from channels.layers import get_channel_layer
@@ -48,6 +48,98 @@ logger = logging.getLogger(__name__)
 # and marks the recording "interrupted" so `recover_recordings_on_startup`
 # can resume it on the next boot via the existing path-reuse logic.
 _DVR_SHUTTING_DOWN = False
+
+
+def _resolve_recording_task_path(path):
+    """Resolve an artifact below (never equal to) the recordings root."""
+    from django.conf import settings
+
+    return resolve_safe_local_data_path(
+        path,
+        allowed_roots=(settings.DISPATCHARR_RECORDINGS_ROOT,),
+        allow_root=False,
+    )
+
+
+def _resolve_recovery_output_paths(custom_properties):
+    """Return jailed recovery paths only when both can safely be reused."""
+    custom_properties = custom_properties or {}
+    hls_dir = _resolve_recording_task_path(custom_properties.get("_hls_dir"))
+    final_path = _resolve_recording_task_path(custom_properties.get("file_path"))
+    if hls_dir and final_path and os.path.isdir(hls_dir):
+        return final_path, hls_dir
+    return None, None
+
+
+def _get_hls_segments(m3u8_path, seg_dir):
+    """Return only relative, regular playlist segments jailed below HLS root."""
+    safe_dir = _resolve_recording_task_path(seg_dir)
+    if not safe_dir or not os.path.isdir(safe_dir):
+        return []
+    safe_playlist = resolve_safe_local_data_path(
+        m3u8_path, allowed_roots=(safe_dir,), allow_root=False
+    )
+    if not safe_playlist or not os.path.isfile(safe_playlist):
+        return []
+
+    segments = []
+    try:
+        with open(safe_playlist) as playlist:
+            for line in playlist:
+                entry = line.strip()
+                if not entry or entry.startswith("#") or os.path.isabs(entry):
+                    continue
+                segment = resolve_safe_local_data_path(
+                    os.path.join(safe_dir, entry),
+                    allowed_roots=(safe_dir,),
+                    allow_root=False,
+                )
+                if segment and os.path.isfile(segment):
+                    segments.append(segment)
+    except (OSError, UnicodeError) as exc:
+        logger.warning("Failed to parse jailed DVR playlist %s: %s", safe_playlist, exc)
+        return []
+    return segments
+
+
+def _get_hls_fallback_segments(seg_dir):
+    """Return validated seg_*.ts files when the playlist has no entries."""
+    safe_dir = _resolve_recording_task_path(seg_dir)
+    if not safe_dir or not os.path.isdir(safe_dir):
+        return []
+    try:
+        candidates = []
+        for name in os.listdir(safe_dir):
+            if not (name.startswith("seg_") and name.endswith(".ts")):
+                continue
+            segment = resolve_safe_local_data_path(
+                os.path.join(safe_dir, name),
+                allowed_roots=(safe_dir,),
+                allow_root=False,
+            )
+            if segment and os.path.isfile(segment):
+                candidates.append(segment)
+        return sorted(candidates)
+    except OSError:
+        return []
+
+
+def _remove_recording_artifacts(hls_dir, final_path):
+    """Best-effort cleanup after re-jailing both database-derived paths."""
+    safe_hls = _resolve_recording_task_path(hls_dir)
+    safe_final = _resolve_recording_task_path(final_path)
+    if safe_hls and os.path.isdir(safe_hls):
+        try:
+            shutil.rmtree(safe_hls)
+            logger.info("Cleaned up recording HLS directory: %s", safe_hls)
+        except OSError as exc:
+            logger.warning("Failed to remove HLS directory %s: %s", safe_hls, exc)
+    if safe_final and os.path.isfile(safe_final):
+        try:
+            os.remove(safe_final)
+            logger.info("Cleaned up recording file: %s", safe_final)
+        except OSError as exc:
+            logger.warning("Failed to remove recording file %s: %s", safe_final, exc)
 
 
 @worker_shutting_down.connect
@@ -1821,13 +1913,8 @@ def run_recording(recording_id, channel_id, start_time_str, end_time_str):
         # fresh `Foo_2.mkv` / `.dvr_{id}_hls` pair and orphan the original
         # segments, producing two MKVs at the end.  Reuse the original paths
         # whenever the HLS directory is still on disk.
-        existing_hls = cp.get("_hls_dir")
-        existing_file = cp.get("file_path")
-        if (
-            existing_hls
-            and existing_file
-            and os.path.isdir(existing_hls)
-        ):
+        existing_file, existing_hls = _resolve_recovery_output_paths(cp)
+        if existing_hls and existing_file:
             final_path = existing_file
             hls_dir = existing_hls
             filename = os.path.basename(final_path)
@@ -2431,39 +2518,14 @@ def run_recording(recording_id, channel_id, start_time_str, end_time_str):
         # Clean up all artifacts for the cancelled recording,
         # including any pre-restart .ts segments from server recovery.
         # Use the in-memory recording_obj since the DB row is already deleted.
-        if hls_dir and os.path.isdir(hls_dir):
-            try:
-                shutil.rmtree(hls_dir)
-                logger.info(f"Cleaned up cancelled recording HLS directory: {hls_dir}")
-            except Exception as _e:
-                logger.warning(f"Failed to remove HLS directory {hls_dir}: {_e}")
-        if final_path:
-            try:
-                if os.path.exists(final_path):
-                    os.remove(final_path)
-                    logger.info(f"Cleaned up cancelled recording MKV placeholder: {final_path}")
-            except Exception:
-                pass
+        _remove_recording_artifacts(hls_dir, final_path)
         return
 
     # --- Post-processing: concat HLS segments → final MKV ---
     remux_success = False
+    hls_dir = _resolve_recording_task_path(hls_dir)
+    final_path = _resolve_recording_task_path(final_path)
     hls_m3u8 = os.path.join(hls_dir, "index.m3u8") if hls_dir else None
-
-    def _get_hls_segments(m3u8_path, seg_dir):
-        """Return ordered segment paths from an HLS m3u8 playlist."""
-        segs = []
-        try:
-            with open(m3u8_path) as _f:
-                for _line in _f:
-                    _line = _line.strip()
-                    if _line and not _line.startswith('#'):
-                        sp = os.path.join(seg_dir, _line) if not os.path.isabs(_line) else _line
-                        if os.path.exists(sp):
-                            segs.append(sp)
-        except Exception as _e:
-            logger.warning(f"DVR recording {recording_id}: failed to parse m3u8: {_e}")
-        return segs
 
     segments = (
         _get_hls_segments(hls_m3u8, hls_dir)
@@ -2472,16 +2534,9 @@ def run_recording(recording_id, channel_id, start_time_str, end_time_str):
     )
     if not segments and hls_dir and os.path.isdir(hls_dir):
         # Fallback: sort all segment files by name if m3u8 is missing or empty
-        try:
-            segments = sorted(
-                os.path.join(hls_dir, f)
-                for f in os.listdir(hls_dir)
-                if f.startswith("seg_") and f.endswith(".ts")
-            )
-        except Exception:
-            segments = []
+        segments = _get_hls_fallback_segments(hls_dir)
 
-    if segments:
+    if segments and final_path:
         concat_list_path = os.path.join(hls_dir, "concat.txt")
         try:
             with open(concat_list_path, "w") as _cl:
@@ -2886,8 +2941,8 @@ def recover_recordings_on_startup():
 
                 # Preserve the pre-restart .ts segment path so run_recording
                 # can concatenate it with the resumed segment later.
-                hls_dir_path = cp.get("_hls_dir")
-                if hls_dir_path and os.path.isdir(hls_dir_path):
+                _existing_file, hls_dir_path = _resolve_recovery_output_paths(cp)
+                if hls_dir_path:
                     existing_segs = [f for f in os.listdir(hls_dir_path) if f.endswith(".ts")]
                     logger.info(
                         f"recover_recordings_on_startup: recording {rec.id} — "
@@ -2934,30 +2989,14 @@ def recover_recordings_on_startup():
         for rec in expired:
             try:
                 cp = rec.custom_properties or {}
-                hls_dir_path = cp.get("_hls_dir")
-                mkv_path = cp.get("file_path")
+                mkv_path, hls_dir_path = _resolve_recovery_output_paths(cp)
 
-                if hls_dir_path and os.path.isdir(hls_dir_path) and mkv_path:
+                if hls_dir_path and mkv_path:
                     # Parse m3u8 for ordered segment list; fall back to sorted filenames
                     _m3u8 = os.path.join(hls_dir_path, "index.m3u8")
-                    _segs = []
-                    if os.path.exists(_m3u8):
-                        try:
-                            with open(_m3u8) as _f:
-                                for _l in _f:
-                                    _l = _l.strip()
-                                    if _l and not _l.startswith('#'):
-                                        _sp = os.path.join(hls_dir_path, _l) if not os.path.isabs(_l) else _l
-                                        if os.path.exists(_sp):
-                                            _segs.append(_sp)
-                        except Exception:
-                            pass
+                    _segs = _get_hls_segments(_m3u8, hls_dir_path)
                     if not _segs:
-                        _segs = sorted(
-                            os.path.join(hls_dir_path, f)
-                            for f in os.listdir(hls_dir_path)
-                            if f.startswith("seg_") and f.endswith(".ts")
-                        )
+                        _segs = _get_hls_fallback_segments(hls_dir_path)
 
                     if _segs:
                         logger.info(
@@ -2979,10 +3018,7 @@ def recover_recordings_on_startup():
                                 cp["status"] = "interrupted"
                                 cp["interrupted_reason"] = "server_restarted_after_end"
                                 cp["remux_success"] = True
-                                try:
-                                    shutil.rmtree(hls_dir_path)
-                                except OSError:
-                                    pass
+                                _remove_recording_artifacts(hls_dir_path, None)
                                 logger.info(
                                     f"recover_recordings_on_startup: recording {rec.id} HLS\u2192MKV concat succeeded"
                                 )

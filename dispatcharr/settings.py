@@ -77,13 +77,24 @@ else:
 
 ENABLE_IP_LOOKUP = os.environ.get("DISPATCHARR_ENABLE_IP_LOOKUP", "true").lower() == "true"
 
-DISPATCHARR_RECORDINGS_ROOT = os.path.normpath(
+_recordings_root = Path(
     os.environ.get("DISPATCHARR_RECORDINGS_ROOT", "/data/recordings")
 )
-if not os.path.isabs(DISPATCHARR_RECORDINGS_ROOT) or DISPATCHARR_RECORDINGS_ROOT == os.path.sep:
+if not _recordings_root.is_absolute():
     raise ImproperlyConfigured(
         "DISPATCHARR_RECORDINGS_ROOT must be an absolute, non-root path."
     )
+try:
+    _recordings_root = _recordings_root.resolve()
+except (OSError, RuntimeError, ValueError) as exc:
+    raise ImproperlyConfigured(
+        "DISPATCHARR_RECORDINGS_ROOT must be an absolute, non-root path."
+    ) from exc
+if _recordings_root == Path(_recordings_root.anchor):
+    raise ImproperlyConfigured(
+        "DISPATCHARR_RECORDINGS_ROOT must be an absolute, non-root path."
+    )
+DISPATCHARR_RECORDINGS_ROOT = str(_recordings_root)
 
 # Set DEBUG to True for development, False for production
 if os.environ.get("DISPATCHARR_DEBUG", "False").lower() == "true":
@@ -92,7 +103,10 @@ else:
     DEBUG = False
 
 ALLOWED_HOSTS = ["*"]
-SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+# Forwarded protocol is resolved per request only after validating REMOTE_ADDR
+# against DISPATCHARR_TRUSTED_PROXIES (see core.utils). Django's global setting
+# cannot express that trust boundary, so it must remain disabled.
+SECURE_PROXY_SSL_HEADER = None
 
 INSTALLED_APPS = [
     "apps.api",

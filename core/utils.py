@@ -699,7 +699,9 @@ def safe_upload_path(filename: str, base_dir) -> str:
     return str(file_path)
 
 
-def resolve_safe_local_data_path(path: str, allowed_roots=("/data/logos",)):
+def resolve_safe_local_data_path(
+    path: str, allowed_roots=("/data/logos",), *, allow_root=True
+):
     """Return a realpath under one of *allowed_roots*, or None if unsafe.
 
     Rejects path traversal and symlinks that escape the allowlisted roots.
@@ -718,7 +720,9 @@ def resolve_safe_local_data_path(path: str, allowed_roots=("/data/logos",)):
             root_real = Path(root).resolve()
         except (OSError, RuntimeError, ValueError):
             continue
-        if real == root_real or real.is_relative_to(root_real):
+        if (allow_root and real == root_real) or (
+            real != root_real and real.is_relative_to(root_real)
+        ):
             return str(real)
     return None
 

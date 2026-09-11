@@ -1,4 +1,5 @@
 """Tests for DVR recording playback authentication (file/hls endpoints)."""
+import os
 import shutil
 import tempfile
 import uuid
@@ -185,6 +186,49 @@ class RecordingPlaybackAuthTests(TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertIn("token=", response["Location"])
         self.assertIn("/file/", response["Location"])
+
+    def test_recording_absolute_urls_ignore_untrusted_forwarded_proto(self, _mock_network):
+        now = timezone.now()
+        pending = self.recordings_root / "pending-proto.mkv"
+        in_progress = Recording.objects.create(
+            channel=self.channel,
+            start_time=now,
+            end_time=now,
+            custom_properties={
+                "status": "recording",
+                "_hls_dir": str(self.hls_dir),
+                "file_path": str(pending),
+            },
+        )
+        completed = Recording.objects.create(
+            channel=self.channel,
+            start_time=now,
+            end_time=now,
+            custom_properties={
+                "status": "completed",
+                "file_path": str(self.tmp_path),
+            },
+        )
+        token = self._jwt_for(self.user)
+        headers = {
+            "HTTP_AUTHORIZATION": f"Bearer {token}",
+            "HTTP_X_FORWARDED_PROTO": "https",
+            "REMOTE_ADDR": "203.0.113.99",
+        }
+        with patch.dict(os.environ, {"DISPATCHARR_TRUSTED_PROXIES": "none"}):
+            file_redirect = self.client.get(
+                f"/api/channels/recordings/{in_progress.id}/file/", **headers
+            )
+            hls_redirect = self.client.get(
+                f"/api/channels/recordings/{completed.id}/hls/index.m3u8", **headers
+            )
+            playlist = self.client.get(
+                f"/api/channels/recordings/{in_progress.id}/hls/index.m3u8", **headers
+            )
+
+        self.assertTrue(file_redirect["Location"].startswith("http://testserver/"))
+        self.assertTrue(hls_redirect["Location"].startswith("http://testserver/"))
+        self.assertIn("http://testserver/", playlist.content.decode("utf-8"))
 
     def test_file_rejects_path_outside_recordings_root(self, _mock_network):
         now = timezone.now()
