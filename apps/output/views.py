@@ -4,7 +4,7 @@ from django.urls import reverse
 from apps.channels.models import Channel, ChannelProfile, ChannelGroup, Stream
 from apps.channels.utils import format_channel_number, is_catchup_enabled
 from apps.vod.utils import is_vod_movies_enabled, is_vod_series_enabled
-from django.db.models import Prefetch
+from django.db.models import Exists, OuterRef, Prefetch, Q
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 from apps.epg.models import ProgramData
@@ -408,12 +408,12 @@ def xc_get_info(request, full=False):
     if user is None:
         return JsonResponse({'error': 'Unauthorized'}, status=401)
 
-    raw_host = request.get_host()
-    if ":" in raw_host:
-        hostname, port = raw_host.split(":", 1)
-    else:
-        hostname = raw_host
-        port = "443" if request.is_secure() else "80"
+    # XC clients use this origin for playback, so share the trusted-proxy
+    # resolver rather than consuming X-Forwarded-* directly.
+    public_origin = urlparse(build_absolute_uri_with_port(request, ""))
+    hostname = public_origin.hostname or request.get_host().split(":", 1)[0]
+    protocol = public_origin.scheme
+    port = str(public_origin.port or (443 if protocol == "https" else 80))
 
     if user.stream_limit and user.stream_limit > 0:
         active_cons = len(get_user_active_connections(user.id))
@@ -434,7 +434,10 @@ def xc_get_info(request, full=False):
             "max_connections": str(max_connections),
             "allowed_output_formats": _xc_allowed_output_formats(user),
         },
-        "server_info": _build_xc_server_info(request, hostname, port),
+        "server_info": {
+            **_build_xc_server_info(request, hostname, port),
+            "server_protocol": protocol,
+        },
     }
 
     if full == True:
@@ -1198,6 +1201,247 @@ def _xc_fetch_priority_distinct_relations(
     return rows
 
 
+RECORDING_VOD_CATEGORY_ID = "999999999"
+RECORDING_VOD_CATEGORY_NAME = "Recordings"
+RECORDING_VOD_STREAM_ID_BASE = 900_000_000
+RECORDING_VOD_MAX_RECORDING_ID = (
+    int(RECORDING_VOD_CATEGORY_ID) - RECORDING_VOD_STREAM_ID_BASE - 1
+)
+
+
+def _xc_filter_enabled_vod_categories(queryset):
+    """Honor configured category state for the row's own M3U account.
+
+    Legacy/imported rows without a configuration relation retain v0.30's
+    existing visibility; an explicit disabled relation hides them.
+    """
+    from apps.vod.models import M3UVODCategoryRelation
+
+    configured = M3UVODCategoryRelation.objects.filter(
+        m3u_account_id=OuterRef("m3u_account_id"),
+        category_id=OuterRef("category_id"),
+    )
+    enabled = M3UVODCategoryRelation.objects.filter(
+        m3u_account_id=OuterRef("m3u_account_id"),
+        category_id=OuterRef("category_id"),
+        enabled=True,
+    )
+    return queryset.annotate(
+        _xc_category_configured=Exists(configured),
+        _xc_category_enabled=Exists(enabled),
+    ).filter(
+        Q(category_id__isnull=True)
+        | Q(_xc_category_configured=False)
+        | Q(_xc_category_enabled=True)
+    )
+
+
+def _xc_filter_discoverable_categories(queryset, account_path):
+    """Apply matching-account category configuration to discovery joins."""
+    from apps.vod.models import M3UVODCategoryRelation
+
+    configured = M3UVODCategoryRelation.objects.filter(
+        category_id=OuterRef("pk"),
+        m3u_account_id=OuterRef(account_path),
+    )
+    enabled = configured.filter(enabled=True)
+    return queryset.annotate(
+        _xc_category_configured=Exists(configured),
+        _xc_category_enabled=Exists(enabled),
+    ).filter(
+        Q(_xc_category_configured=False) | Q(_xc_category_enabled=True)
+    )
+
+
+def _xc_recording_stream_id(recording):
+    if recording.id <= 0 or recording.id > RECORDING_VOD_MAX_RECORDING_ID:
+        return None
+    return str(RECORDING_VOD_STREAM_ID_BASE + recording.id)
+
+
+def _xc_recording_file(recording):
+    """Return a confined, non-empty regular recording path, else ``None``."""
+    import stat
+    from apps.channels.api_views import _resolve_recording_storage_path
+
+    path = _resolve_recording_storage_path(
+        (recording.custom_properties or {}).get("file_path")
+    )
+    if not path:
+        return None
+    try:
+        file_stat = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_size <= 0:
+        return None
+    return path
+
+
+def _xc_completed_recordings_for_user(user):
+    """Return completed, playable recordings under XC's least-privilege gates."""
+    from apps.channels.dvr_access import is_dvr_view_enabled, recordings_queryset_for_user
+    from apps.channels.models import Recording
+    from apps.vod.models import Movie
+
+    if not is_vod_movies_enabled(user=user) or not is_dvr_view_enabled(user=user):
+        return []
+    queryset = Recording.objects.filter(
+        custom_properties__status="completed",
+        channel__hidden_from_output=False,
+        id__lte=RECORDING_VOD_MAX_RECORDING_ID,
+    ).select_related("channel").order_by("-end_time", "-id")
+    queryset = recordings_queryset_for_user(queryset, user)
+    if user.user_level < 10 and (user.custom_properties or {}).get(
+        "hide_adult_content", False
+    ):
+        queryset = queryset.filter(channel__is_adult=False)
+
+    # Refuse ambiguous IDs if a manually assigned Movie PK occupies the
+    # reserved virtual range.
+    collisions = {
+        str(value)
+        for value in Movie.objects.filter(
+            id__gte=RECORDING_VOD_STREAM_ID_BASE + 1,
+            id__lt=int(RECORDING_VOD_CATEGORY_ID),
+        ).values_list("id", flat=True)
+    }
+    return [
+        recording
+        for recording in queryset
+        if _xc_recording_stream_id(recording) not in collisions
+        and _xc_recording_file(recording)
+    ]
+
+
+def _xc_get_available_recording(user, stream_id):
+    raw_id = str(stream_id) if stream_id is not None else ""
+    if not raw_id.isdecimal():
+        return None
+    numeric_id = int(raw_id)
+    # Reject aliases such as leading zeroes and keep the category sentinel out
+    # of the virtual stream namespace.
+    if raw_id != str(numeric_id):
+        return None
+    recording_id = numeric_id - RECORDING_VOD_STREAM_ID_BASE
+    if recording_id <= 0 or recording_id > RECORDING_VOD_MAX_RECORDING_ID:
+        return None
+
+    from apps.channels.models import Recording
+    from apps.vod.models import Movie
+
+    if Movie.objects.filter(pk=numeric_id).exists():
+        return None
+    try:
+        recording = Recording.objects.select_related("channel").get(pk=recording_id)
+    except Recording.DoesNotExist:
+        return None
+    available_ids = {row.id for row in _xc_completed_recordings_for_user(user)}
+    return recording if recording.id in available_ids else None
+
+
+def _xc_recording_row(recording, num):
+    cp = recording.custom_properties or {}
+    path = _xc_recording_file(recording)
+    title = cp.get("title") or cp.get("name") or recording.channel.name
+    extension = os.path.splitext(path)[1].lstrip(".") or "mkv"
+    return {
+        "num": num,
+        "name": title,
+        "stream_type": "movie",
+        "stream_id": _xc_recording_stream_id(recording),
+        "stream_icon": None,
+        "rating": "0",
+        "rating_5based": 0,
+        "added": str(int(recording.end_time.timestamp())),
+        "is_adult": int(recording.channel.is_adult),
+        "tmdb_id": "",
+        "imdb_id": "",
+        "trailer": "",
+        "plot": cp.get("description") or "",
+        "genre": RECORDING_VOD_CATEGORY_NAME,
+        "year": recording.end_time.year,
+        "director": "",
+        "cast": "",
+        "release_date": recording.end_time.date().isoformat(),
+        "category_id": RECORDING_VOD_CATEGORY_ID,
+        "category_ids": [RECORDING_VOD_CATEGORY_ID],
+        "container_extension": extension,
+        "custom_sid": None,
+        "direct_source": "",
+    }
+
+
+def serve_xc_recording_file(request, recording):
+    """Serve an already-authorized XC recording without invoking DRF auth again."""
+    import mimetypes
+    import stat
+
+    file_path = _xc_recording_file(recording)
+    if not file_path:
+        raise Http404("Recording file not found")
+    try:
+        file_handle = open(file_path, "rb")
+        file_stat = os.fstat(file_handle.fileno())
+    except OSError:
+        raise Http404("Recording file not found")
+    if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_size <= 0:
+        file_handle.close()
+        raise Http404("Recording file not found")
+
+    file_size = file_stat.st_size
+    content_type = mimetypes.guess_type(file_path)[0] or "application/octet-stream"
+    safe_name = os.path.basename(
+        (recording.custom_properties or {}).get("file_name") or "recording"
+    ).replace('"', "").replace("\r", "").replace("\n", "")
+    range_header = request.META.get("HTTP_RANGE", "").strip()
+
+    if range_header.startswith("bytes="):
+        try:
+            range_spec = range_header.split("=", 1)[1]
+            if "," in range_spec:
+                raise ValueError
+            start_str, end_str = range_spec.split("-", 1)
+            start = int(start_str) if start_str else 0
+            end = int(end_str) if end_str else file_size - 1
+            start = max(0, start)
+            end = min(file_size - 1, end)
+            if start > end:
+                raise ValueError
+        except (TypeError, ValueError):
+            file_handle.close()
+            response = HttpResponse(status=416)
+            response["Content-Range"] = f"bytes */{file_size}"
+            return response
+
+        def ranged_content():
+            try:
+                file_handle.seek(start)
+                remaining = end - start + 1
+                while remaining:
+                    chunk = file_handle.read(min(8192, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    yield chunk
+            finally:
+                file_handle.close()
+
+        response = StreamingHttpResponse(
+            ranged_content(), status=206, content_type=content_type
+        )
+        response["Content-Range"] = f"bytes {start}-{end}/{file_size}"
+        response["Content-Length"] = str(end - start + 1)
+    else:
+        from django.http import FileResponse
+
+        response = FileResponse(file_handle, content_type=content_type)
+        response["Content-Length"] = str(file_size)
+    response["Accept-Ranges"] = "bytes"
+    response["Content-Disposition"] = f'inline; filename="{safe_name}"'
+    return response
+
+
 def xc_get_vod_categories(user):
     """Get VOD categories for XtreamCodes API"""
     if not is_vod_movies_enabled(user=user):
@@ -1206,12 +1450,18 @@ def xc_get_vod_categories(user):
     from apps.vod.models import VODCategory, M3UMovieRelation
 
     response = []
+    if _xc_completed_recordings_for_user(user):
+        response.append({
+            "category_id": RECORDING_VOD_CATEGORY_ID,
+            "category_name": RECORDING_VOD_CATEGORY_NAME,
+            "parent_id": 0,
+        })
 
     # Users with VOD access get it from all active M3U accounts
-    categories = VODCategory.objects.filter(
+    categories = _xc_filter_discoverable_categories(VODCategory.objects.filter(
         category_type='movie',
-        m3umovierelation__m3u_account__is_active=True
-    ).distinct().order_by(Lower("name"))
+        m3umovierelation__m3u_account__is_active=True,
+    ), "m3umovierelation__m3u_account_id").distinct().order_by(Lower("name"))
 
     for category in categories:
         response.append({
@@ -1228,8 +1478,15 @@ def xc_get_vod_streams(request, user, category_id=None):
     if not is_vod_movies_enabled(user=user):
         return []
 
+    if category_id == RECORDING_VOD_CATEGORY_ID:
+        return [
+            _xc_recording_row(recording, num)
+            for num, recording in enumerate(_xc_completed_recordings_for_user(user), 1)
+        ]
+
     from apps.vod.models import M3UMovieRelation
 
+    requested_category_id = category_id
     rel_filters = {"m3u_account__is_active": True}
     if category_id:
         rel_filters["category_id"] = category_id
@@ -1237,8 +1494,9 @@ def xc_get_vod_streams(request, user, category_id=None):
     if user.user_level < 10 and (user.custom_properties or {}).get('hide_adult_content', False):
         rel_filters["movie__is_adult"] = False
 
+    enabled_manager = _xc_filter_enabled_vod_categories(M3UMovieRelation.objects.all())
     relations = _xc_fetch_priority_distinct_relations(
-        manager=M3UMovieRelation.objects,
+        manager=enabled_manager,
         rel_filters=rel_filters,
         distinct_field='movie_id',
         value_fields=XC_MOVIE_VALUE_FIELDS,
@@ -1253,9 +1511,9 @@ def xc_get_vod_streams(request, user, category_id=None):
     append = streams.append
     for num, row in enumerate(relations, 1):
         custom_props = row['movie__custom_properties'] or {}
-        category_id = row['category_id']
-        category_id_str = str(category_id) if category_id else "0"
-        category_id_list = [category_id] if category_id else []
+        stream_category_id = row['category_id']
+        category_id_str = str(stream_category_id) if stream_category_id else "0"
+        category_id_list = [stream_category_id] if stream_category_id else []
         rating = row['movie__rating']
         artwork = _xc_relation_artwork_from_row(row, custom_props)
 
@@ -1293,6 +1551,13 @@ def xc_get_vod_streams(request, user, category_id=None):
             "direct_source": "",
         })
 
+    if not requested_category_id:
+        streams.extend(
+            _xc_recording_row(recording, num)
+            for num, recording in enumerate(
+                _xc_completed_recordings_for_user(user), len(streams) + 1
+            )
+        )
     return streams
 
 
@@ -1306,10 +1571,10 @@ def xc_get_series_categories(user):
     response = []
 
     # Users with VOD access get series from all active M3U accounts
-    categories = VODCategory.objects.filter(
+    categories = _xc_filter_discoverable_categories(VODCategory.objects.filter(
         category_type='series',
-        m3useriesrelation__m3u_account__is_active=True
-    ).distinct().order_by(Lower("name"))
+        m3useriesrelation__m3u_account__is_active=True,
+    ), "m3useriesrelation__m3u_account_id").distinct().order_by(Lower("name"))
 
     for category in categories:
         response.append({
@@ -1332,8 +1597,9 @@ def xc_get_series(request, user, category_id=None):
     if category_id:
         rel_filters["category_id"] = category_id
 
+    enabled_manager = _xc_filter_enabled_vod_categories(M3USeriesRelation.objects.all())
     relations = _xc_fetch_priority_distinct_relations(
-        manager=M3USeriesRelation.objects,
+        manager=enabled_manager,
         rel_filters=rel_filters,
         distinct_field='series_id',
         value_fields=XC_SERIES_VALUE_FIELDS,
@@ -1663,6 +1929,49 @@ def xc_get_vod_info(request, user, vod_id):
     if not is_vod_movies_enabled(user=user):
         raise Http404()
 
+    if vod_id is None or not str(vod_id).isdecimal():
+        raise Http404()
+
+    recording = _xc_get_available_recording(user, vod_id)
+    if recording is not None:
+        row = _xc_recording_row(recording, 1)
+        return {
+            "info": {
+                "name": row["name"],
+                "o_name": row["name"],
+                "cover_big": None,
+                "movie_image": None,
+                "description": row["plot"],
+                "plot": row["plot"],
+                "year": row["year"],
+                "release_date": row["release_date"],
+                "genre": row["genre"],
+                "director": "",
+                "actors": "",
+                "cast": "",
+                "country": "",
+                "rating": "0",
+                "imdb_id": "",
+                "tmdb_id": "",
+                "youtube_trailer": "",
+                "backdrop_path": [],
+                "cover": "",
+                "bitrate": 0,
+                "video": {},
+                "audio": {},
+            },
+            "movie_data": {
+                "stream_id": row["stream_id"],
+                "name": row["name"],
+                "added": row["added"],
+                "category_id": RECORDING_VOD_CATEGORY_ID,
+                "category_ids": [RECORDING_VOD_CATEGORY_ID],
+                "container_extension": row["container_extension"],
+                "custom_sid": None,
+                "direct_source": "",
+            },
+        }
+
     from apps.vod.models import M3UMovieRelation
     from django.utils import timezone
     from datetime import timedelta
@@ -1677,7 +1986,9 @@ def xc_get_vod_info(request, user, vod_id):
 
     try:
         # Order by account priority to get the best relation when multiple exist
-        movie_relation = M3UMovieRelation.objects.select_related('movie', 'movie__logo').filter(**filters).order_by('-m3u_account__priority', 'id').first()
+        movie_relation = _xc_filter_enabled_vod_categories(
+            M3UMovieRelation.objects.select_related('movie', 'movie__logo').filter(**filters)
+        ).order_by('-m3u_account__priority', 'id').first()
         if not movie_relation:
             raise Http404()
         movie = movie_relation.movie
