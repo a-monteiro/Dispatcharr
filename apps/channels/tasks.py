@@ -3049,7 +3049,7 @@ def recover_recordings_on_startup():
                 # attempt) are deduplicated by Celery/Redis.
                 recovery_task_id = f"dvr-recover-{rec.id}"
                 run_recording.apply_async(
-                    args=[rec.id, rec.channel_id, str(now), str(rec.end_time)],
+                    args=[rec.id, rec.channel_id, str(rec.start_time), str(rec.end_time)],
                     eta=now,
                     task_id=recovery_task_id,
                 )
