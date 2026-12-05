@@ -20,6 +20,7 @@ from celery.signals import worker_shutting_down
 from django.utils.text import slugify
 
 from apps.channels.dvr_remux import remux_hls_to_mkv
+from apps.channels.recording_paths import confine_recording_path, rmtree_confined
 from apps.channels.epg_matching import (
     apply_matched_epg_to_channels,
     build_epg_matching_catalog,
@@ -2066,8 +2067,15 @@ def run_recording(recording_id, channel_id, start_time_str, end_time_str):
         # fresh `Foo_2.mkv` / `.dvr_{id}_hls` pair and orphan the original
         # segments, producing two MKVs at the end.  Reuse the original paths
         # whenever the HLS directory is still on disk.
-        existing_hls = cp.get("_hls_dir")
-        existing_file = cp.get("file_path")
+        # custom_properties is API-writable: only resume into paths confined
+        # to the recordings root (no root alias, escape or symlink leaf).
+        existing_hls = confine_recording_path(cp.get("_hls_dir"))
+        existing_file = confine_recording_path(cp.get("file_path"))
+        if (cp.get("_hls_dir") or cp.get("file_path")) and not (existing_hls and existing_file):
+            logger.warning(
+                f"run_recording {recording_id}: stored artifact paths are outside "
+                f"the recordings root; not resuming into them"
+            )
         if (
             existing_hls
             and existing_file
@@ -2632,14 +2640,15 @@ def run_recording(recording_id, channel_id, start_time_str, end_time_str):
         # were resolved before the row was deleted.
         if hls_dir and os.path.isdir(hls_dir):
             try:
-                shutil.rmtree(hls_dir)
-                logger.info(f"Cleaned up cancelled recording HLS directory: {hls_dir}")
+                if rmtree_confined(hls_dir, label=f"DVR recording {recording_id}"):
+                    logger.info(f"Cleaned up cancelled recording HLS directory: {hls_dir}")
             except Exception as _e:
                 logger.warning(f"Failed to remove HLS directory {hls_dir}: {_e}")
-        if final_path:
+        _final_safe = confine_recording_path(final_path)
+        if _final_safe:
             try:
-                if os.path.exists(final_path):
-                    os.remove(final_path)
+                if os.path.isfile(_final_safe):
+                    os.remove(_final_safe)
                     logger.info(f"Cleaned up cancelled recording MKV placeholder: {final_path}")
             except Exception:
                 pass
@@ -2697,8 +2706,12 @@ def run_recording(recording_id, channel_id, start_time_str, end_time_str):
 
     # --- Post-processing: remux HLS playlist → final MKV ---
     remux_success = False
-    hls_m3u8 = os.path.join(hls_dir, "index.m3u8") if hls_dir else None
     _log_label = f"DVR recording {recording_id}"
+    if hls_dir and not (confine_recording_path(hls_dir) and confine_recording_path(final_path)):
+        logger.warning(f"{_log_label}: artifact paths outside the recordings root, skipping remux")
+        hls_m3u8 = None
+    else:
+        hls_m3u8 = os.path.join(hls_dir, "index.m3u8") if hls_dir else None
 
     if hls_m3u8 and os.path.exists(hls_m3u8):
         try:
@@ -2755,8 +2768,8 @@ def run_recording(recording_id, channel_id, start_time_str, end_time_str):
                 except Exception as _ve:
                     logger.debug(f"DVR recording {recording_id}: viewer wait check failed: {_ve}")
                 try:
-                    shutil.rmtree(hls_dir)
-                    logger.debug(f"Cleaned up HLS directory: {hls_dir}")
+                    if rmtree_confined(hls_dir, label=_log_label):
+                        logger.debug(f"Cleaned up HLS directory: {hls_dir}")
                 except Exception as _e:
                     logger.warning(f"Failed to remove HLS directory {hls_dir}: {_e}")
                 # Now that the HLS dir is gone, clear _hls_dir from custom_properties
@@ -3021,7 +3034,7 @@ def recover_recordings_on_startup():
 
                 # Preserve the pre-restart HLS working dir so run_recording
                 # can resume append_list into the same segment set.
-                hls_dir_path = cp.get("_hls_dir")
+                hls_dir_path = confine_recording_path(cp.get("_hls_dir"))
                 if hls_dir_path and os.path.isdir(hls_dir_path):
                     existing_segs = [f for f in os.listdir(hls_dir_path) if f.endswith(".ts")]
                     logger.info(
@@ -3069,8 +3082,15 @@ def recover_recordings_on_startup():
         for rec in expired:
             try:
                 cp = rec.custom_properties or {}
-                hls_dir_path = cp.get("_hls_dir")
-                mkv_path = cp.get("file_path")
+                # Never remux from / write to / rmtree a stored path that is
+                # not confined to the recordings root.
+                hls_dir_path = confine_recording_path(cp.get("_hls_dir"))
+                mkv_path = confine_recording_path(cp.get("file_path"))
+                if (cp.get("_hls_dir") or cp.get("file_path")) and not (hls_dir_path and mkv_path):
+                    logger.warning(
+                        f"recover_recordings_on_startup: recording {rec.id} artifact "
+                        f"paths are outside the recordings root; leaving them untouched"
+                    )
 
                 if hls_dir_path and os.path.isdir(hls_dir_path) and mkv_path:
                     _m3u8 = os.path.join(hls_dir_path, "index.m3u8")
@@ -3089,7 +3109,7 @@ def recover_recordings_on_startup():
                             cp["remux_success"] = _ok
                             if _ok:
                                 try:
-                                    shutil.rmtree(hls_dir_path)
+                                    rmtree_confined(hls_dir_path, label=_log_label)
                                 except OSError:
                                     pass
                                 cp.pop("_hls_dir", None)

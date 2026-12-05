@@ -748,7 +748,11 @@ class PlaylistRemuxTests(TestCase):
 
         channel = _make_channel("Expired Remux Recovery", 302)
         now = timezone.now()
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            # Artifact paths must be confined to the recordings root; point
+            # the root at this fixture's directory.
+            "apps.channels.recording_paths.RECORDINGS_ROOT", tmp
+        ):
             hls = os.path.join(tmp, "hls")
             os.makedirs(hls)
             m3u8 = os.path.join(hls, "index.m3u8")

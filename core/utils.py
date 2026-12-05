@@ -725,12 +725,15 @@ def safe_upload_path(filename: str, base_dir) -> str:
     return str(file_path)
 
 
-def resolve_safe_local_data_path(path: str, allowed_roots=("/data/logos",)):
+def resolve_safe_local_data_path(path: str, allowed_roots=("/data/logos",), *, allow_root=True):
     """Return a realpath under one of *allowed_roots*, or None if unsafe.
 
     Rejects path traversal (``/data/../etc/passwd``), symlinks that escape
     the allowlisted roots, and non-``/data`` paths. Used by logo cache
     endpoints that must remain AllowAny for player clients.
+
+    With ``allow_root=False`` the root itself (or any alias of it) is refused,
+    so artifact consumers can never be handed the whole tree.
     """
     if not path or not isinstance(path, str):
         return None
@@ -745,7 +748,7 @@ def resolve_safe_local_data_path(path: str, allowed_roots=("/data/logos",)):
             root_real = Path(root).resolve()
         except (OSError, RuntimeError, ValueError):
             continue
-        if real == root_real or real.is_relative_to(root_real):
+        if (allow_root and real == root_real) or (real != root_real and real.is_relative_to(root_real)):
             return str(real)
     return None
 

@@ -3695,9 +3695,9 @@ RECORDINGS_STORAGE_ROOT = "/data/recordings"
 
 
 def _resolve_recording_storage_path(path):
-    """Return a realpath under /data/recordings, or None if unsafe/missing path."""
+    """Return a realpath strictly below /data/recordings (never the root), or None."""
     return resolve_safe_local_data_path(
-        path, allowed_roots=(RECORDINGS_STORAGE_ROOT,)
+        path, allowed_roots=(RECORDINGS_STORAGE_ROOT,), allow_root=False
     )
 
 
