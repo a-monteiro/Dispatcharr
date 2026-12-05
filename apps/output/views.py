@@ -1241,12 +1241,21 @@ def _xc_recording_row(recording, num):
     if not path:
         return None
     cp = recording.custom_properties or {}
+    program = cp.get("program") if isinstance(cp.get("program"), dict) else {}
+
+    def _text(*values):
+        return next((v.strip() for v in values if isinstance(v, str) and v.strip()), "")
+
+    title = _text(cp.get("title"), program.get("title"), cp.get("name"), recording.channel.name)
+    subtitle = _text(program.get("sub_title"))
+    if subtitle and subtitle.casefold() not in title.casefold():
+        title = f"{title} — {subtitle}"
     return {
-        "num": num, "name": cp.get("title") or cp.get("name") or recording.channel.name,
+        "num": num, "name": title,
         "stream_type": "movie", "stream_id": _xc_recording_stream_id(recording),
         "stream_icon": None, "rating": "0", "rating_5based": 0,
         "added": str(int(recording.end_time.timestamp())), "is_adult": int(recording.channel.is_adult),
-        "tmdb_id": "", "imdb_id": "", "trailer": "", "plot": cp.get("description") or "",
+        "tmdb_id": "", "imdb_id": "", "trailer": "", "plot": _text(cp.get("description"), program.get("description")),
         "genre": RECORDING_VOD_CATEGORY_NAME, "year": recording.end_time.year,
         "director": "", "cast": "", "release_date": recording.end_time.date().isoformat(),
         "category_id": RECORDING_VOD_CATEGORY_ID, "category_ids": [RECORDING_VOD_CATEGORY_ID],

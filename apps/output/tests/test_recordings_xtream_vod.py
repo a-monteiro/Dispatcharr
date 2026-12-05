@@ -63,6 +63,24 @@ class RecordingVodTests(TransactionTestCase):
         self.assertEqual([r['num'] for r in self.rows()], [1, 2, 3])
         self.assertEqual([r['stream_id'] for r in self.rows(str(self.category.id))], [self.movie.id])
 
+    def test_title_and_plot_fall_back_to_programme_guide(self):
+        cp = {k: v for k, v in self.recording.custom_properties.items() if k not in ('title', 'description')}
+        cp['program'] = {'title': 'MotoGP: Aragon Grand Prix', 'sub_title': 'Race', 'description': 'Guide plot'}
+        self.recording.custom_properties = cp
+        self.recording.save(update_fields=['custom_properties'])
+        row, info = self.rows(CATEGORY)[0], self.info()
+        self.assertEqual(row['name'], 'MotoGP: Aragon Grand Prix — Race')
+        self.assertEqual(row['plot'], 'Guide plot')
+        self.assertEqual(info['info']['name'], 'MotoGP: Aragon Grand Prix — Race')
+        cp['program'] = {'title': 'Aragon — Race', 'sub_title': 'race'}
+        self.recording.custom_properties = cp
+        self.recording.save(update_fields=['custom_properties'])
+        self.assertEqual(self.rows(CATEGORY)[0]['name'], 'Aragon — Race')
+        cp['program'] = {'title': '  '}
+        self.recording.custom_properties = cp
+        self.recording.save(update_fields=['custom_properties'])
+        self.assertEqual(self.rows(CATEGORY)[0]['name'], 'Source')
+
     def test_metadata(self):
         row, info = self.rows(CATEGORY)[0], self.info()
         for key, value in {'name': 'Hungarian Grand Prix', 'plot': 'Race recording',
