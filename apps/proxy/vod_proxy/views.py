@@ -1574,6 +1574,11 @@ def stream_xc_movie(request, username, password, stream_id, extension):
     if not is_vod_movies_enabled(user=user):
         return JsonResponse({"error": "Forbidden"}, status=403)
 
+    from apps.output.views import _xc_get_available_recording, serve_xc_recording_file
+    recording = _xc_get_available_recording(user, stream_id)
+    if recording is not None:
+        return serve_xc_recording_file(request._request, recording)
+
     # Users with movie access get it from all active M3U accounts
     filters = {"movie_id": stream_id, "m3u_account__is_active": True}
 

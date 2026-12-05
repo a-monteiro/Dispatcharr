@@ -1175,6 +1175,224 @@ def _xc_fetch_priority_distinct_relations(
     return rows
 
 
+RECORDING_VOD_CATEGORY_ID = "999999999"
+RECORDING_VOD_CATEGORY_NAME = "Recordings"
+RECORDING_VOD_STREAM_ID_BASE = 900_000_000
+RECORDING_VOD_MAX_RECORDING_ID = 99_999_998
+
+
+def _xc_recording_stream_id(recording):
+    if 0 < recording.id <= RECORDING_VOD_MAX_RECORDING_ID:
+        return str(RECORDING_VOD_STREAM_ID_BASE + recording.id)
+    return None
+
+
+def _xc_recording_file(recording):
+    """Reuse the upstream recordings jail; require a nonempty regular file."""
+    import os
+    import stat
+    from apps.channels.api_views import _resolve_recording_storage_path
+    path = _resolve_recording_storage_path((recording.custom_properties or {}).get("file_path"))
+    if not path:
+        return None
+    try:
+        file_stat = os.stat(path)
+    except OSError:
+        return None
+    return path if stat.S_ISREG(file_stat.st_mode) and file_stat.st_size > 0 else None
+
+
+def _xc_completed_recordings_for_user(user):
+    from apps.channels.dvr_access import is_dvr_view_enabled, recordings_queryset_for_user
+    from apps.channels.models import Recording
+    from apps.vod.models import Movie, VODCategory
+    if not is_vod_movies_enabled(user=user) or not is_dvr_view_enabled(user=user):
+        return []
+    if VODCategory.objects.filter(pk=int(RECORDING_VOD_CATEGORY_ID)).exists():
+        return []
+    queryset = Recording.objects.filter(
+        custom_properties__status="completed", channel__hidden_from_output=False,
+        id__lte=RECORDING_VOD_MAX_RECORDING_ID,
+    ).select_related("channel").order_by("-end_time", "-id")
+    queryset = recordings_queryset_for_user(queryset, user)
+    collisions = {str(pk) for pk in Movie.objects.filter(
+        id__gt=RECORDING_VOD_STREAM_ID_BASE, id__lt=int(RECORDING_VOD_CATEGORY_ID),
+    ).values_list("id", flat=True)}
+    return [recording for recording in queryset
+            if _xc_recording_stream_id(recording) not in collisions and _xc_recording_file(recording)]
+
+
+def _xc_get_available_recording(user, stream_id):
+    raw_id = str(stream_id) if stream_id is not None else ""
+    if not raw_id.isascii() or not raw_id.isdecimal() or len(raw_id) > 9:
+        return None
+    numeric_id = int(raw_id)
+    recording_id = numeric_id - RECORDING_VOD_STREAM_ID_BASE
+    if raw_id != str(numeric_id) or not 0 < recording_id <= RECORDING_VOD_MAX_RECORDING_ID:
+        return None
+    return next((row for row in _xc_completed_recordings_for_user(user) if row.id == recording_id), None)
+
+
+def _xc_recording_row(recording, num):
+    import os
+    path = _xc_recording_file(recording)
+    if not path:
+        return None
+    cp = recording.custom_properties or {}
+    return {
+        "num": num, "name": cp.get("title") or cp.get("name") or recording.channel.name,
+        "stream_type": "movie", "stream_id": _xc_recording_stream_id(recording),
+        "stream_icon": None, "rating": "0", "rating_5based": 0,
+        "added": str(int(recording.end_time.timestamp())), "is_adult": int(recording.channel.is_adult),
+        "tmdb_id": "", "imdb_id": "", "trailer": "", "plot": cp.get("description") or "",
+        "genre": RECORDING_VOD_CATEGORY_NAME, "year": recording.end_time.year,
+        "director": "", "cast": "", "release_date": recording.end_time.date().isoformat(),
+        "category_id": RECORDING_VOD_CATEGORY_ID, "category_ids": [RECORDING_VOD_CATEGORY_ID],
+        "container_extension": os.path.splitext(path)[1].lstrip(".") or "mkv",
+        "custom_sid": None, "direct_source": "",
+    }
+
+
+def _xc_open_recording(recording):
+    """Open below the trusted Linux storage root without following symlinks.
+
+    Directory writers must be trusted not to introduce hardlink aliases: a path
+    jail cannot establish inode provenance or prevent in-place writer mutation.
+    Keep traversal descriptors until every edge has been revalidated; serve only
+    the opened, fstat-validated descriptor, never reopen a checked pathname.
+    """
+    import os
+    import stat
+    from apps.channels.api_views import RECORDINGS_STORAGE_ROOT
+
+    path = (recording.custom_properties or {}).get("file_path")
+    root = RECORDINGS_STORAGE_ROOT.rstrip("/")
+    if not isinstance(path, str) or not path.startswith(root + "/"):
+        raise OSError("Invalid recording path")
+    parts = path[len(root) + 1:].split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise OSError("Invalid recording path")
+    descriptors = []
+    pins = []
+    try:
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        descriptors.append(os.open(root, directory_flags))
+        edges = []
+        for index, part in enumerate(parts):
+            parent = descriptors[-1]
+            # Pin the observed inode to prevent unlink/recreate inode reuse.
+            pin = os.open(part, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+            pins.append(pin)
+            before = os.fstat(pin)
+            final = index == len(parts) - 1
+            if not (stat.S_ISREG(before.st_mode) if final else stat.S_ISDIR(before.st_mode)):
+                raise OSError("Not a regular recording path")
+            flags = (os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+                     if final else directory_flags)
+            fd = os.open(part, flags, dir_fd=parent)
+            descriptors.append(fd)
+            opened = os.fstat(fd)
+            if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
+                raise OSError("Recording path replaced")
+            edges.append((parent, part, opened))
+        if not stat.S_ISREG(opened.st_mode) or opened.st_size <= 0:
+            raise OSError("Empty or nonregular recording")
+        for parent, part, expected in edges:
+            current = os.stat(part, dir_fd=parent, follow_symlinks=False)
+            if (current.st_dev, current.st_ino) != (expected.st_dev, expected.st_ino):
+                raise OSError("Recording path replaced")
+        handle = os.fdopen(descriptors[-1], "rb")
+        descriptors.pop()
+        return handle, opened.st_size, path
+    finally:
+        for fd in reversed(pins):
+            os.close(fd)
+        for fd in reversed(descriptors):
+            os.close(fd)
+
+
+def serve_xc_recording_file(request, recording):
+    """Serve an XC-authorized recording directly, preserving v0.30 range semantics."""
+    try:
+        handle, size, path = _xc_open_recording(recording)
+    except (OSError, ValueError):
+        raise Http404("Recording file not found")
+    try:
+        return _xc_recording_response(request, recording, handle, size, path)
+    except BaseException:
+        handle.close()
+        raise
+
+
+def _xc_recording_response(request, recording, handle, size, path):
+    """Transfer ownership only after construction; EOF on truncation is final.
+
+    Content-Length describes the initial snapshot, not an immutable copy. A
+    truncate can produce a short body; append never extends the byte budget.
+    """
+    import os
+    import mimetypes
+    content_type = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    safe_name = os.path.basename((recording.custom_properties or {}).get("file_name") or "recording")
+    safe_name = safe_name.replace('"', "").replace("\r", "").replace("\n", "")
+    range_header = request.META.get("HTTP_RANGE", "").strip()
+    if range_header:
+        try:
+            if not range_header.startswith("bytes="):
+                raise ValueError
+            spec = range_header.split("=", 1)[1]
+            if "," in spec:
+                raise ValueError
+            start_str, end_str = spec.split("-", 1)
+            if not start_str and not end_str:
+                raise ValueError
+            if (start_str and not start_str.isdecimal()) or (end_str and not end_str.isdecimal()):
+                raise ValueError
+            if not start_str:
+                suffix = int(end_str)
+                if suffix <= 0:
+                    raise ValueError
+                start, end = max(0, size - suffix), size - 1
+            else:
+                start = int(start_str)
+                end = min(size - 1, int(end_str)) if end_str else size - 1
+                if start >= size:
+                    raise ValueError
+            if start > end:
+                raise ValueError
+        except (ValueError, TypeError):
+            handle.close()
+            response = HttpResponse(status=416)
+            response["Content-Range"] = f"bytes */{size}"
+            return response
+    else:
+        start, end = 0, size - 1
+
+    def bounded_content():
+        try:
+            handle.seek(start)
+            remaining = end - start + 1
+            while remaining:
+                chunk = handle.read(min(8192, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+        finally:
+            handle.close()
+
+    response = StreamingHttpResponse(bounded_content(), status=206 if range_header else 200,
+                                     content_type=content_type)
+    # A generator's finally does not run if it has never been started.
+    response._resource_closers.append(handle.close)
+    if range_header:
+        response["Content-Range"] = f"bytes {start}-{end}/{size}"
+    response["Content-Length"] = str(end - start + 1)
+    response["Accept-Ranges"] = "bytes"
+    response["Content-Disposition"] = f'inline; filename="{safe_name}"'
+    return response
+
+
 def xc_get_vod_categories(user):
     """Get VOD categories for XtreamCodes API"""
     if not is_vod_movies_enabled(user=user):
@@ -1191,6 +1409,10 @@ def xc_get_vod_categories(user):
             m3u_account__is_active=True,
         )).values('category_id'),
     ).distinct().order_by(Lower("name"))
+
+    if _xc_completed_recordings_for_user(user):
+        response.append({"category_id": RECORDING_VOD_CATEGORY_ID,
+                         "category_name": RECORDING_VOD_CATEGORY_NAME, "parent_id": 0})
 
     for category in categories:
         response.append({
@@ -1209,6 +1431,13 @@ def xc_get_vod_streams(request, user, category_id=None):
 
     from apps.vod.models import M3UMovieRelation
 
+    from apps.vod.models import VODCategory
+    if category_id == RECORDING_VOD_CATEGORY_ID and not VODCategory.objects.filter(
+        pk=int(RECORDING_VOD_CATEGORY_ID)
+    ).exists():
+        return [row for num, recording in enumerate(_xc_completed_recordings_for_user(user), 1)
+                if (row := _xc_recording_row(recording, num)) is not None]
+    requested_category_id = category_id
     rel_filters = {"m3u_account__is_active": True}
     if category_id:
         rel_filters["category_id"] = category_id
@@ -1272,6 +1501,10 @@ def xc_get_vod_streams(request, user, category_id=None):
             "direct_source": "",
         })
 
+    if not requested_category_id:
+        streams.extend(row for num, recording in enumerate(
+            _xc_completed_recordings_for_user(user), len(streams) + 1
+        ) if (row := _xc_recording_row(recording, num)) is not None)
     return streams
 
 
@@ -1647,6 +1880,27 @@ def xc_get_vod_info(request, user, vod_id):
     """Get detailed VOD (movie) information"""
     if not is_vod_movies_enabled(user=user):
         raise Http404()
+
+    if vod_id is None or not str(vod_id).isascii() or not str(vod_id).isdecimal():
+        raise Http404()
+    recording = _xc_get_available_recording(user, vod_id)
+    if recording is not None:
+        row = _xc_recording_row(recording, 1)
+        if row is None:
+            raise Http404()
+        return {
+            "info": {
+                "name": row["name"], "o_name": row["name"], "cover_big": None, "movie_image": None,
+                "description": row["plot"], "plot": row["plot"], "year": row["year"],
+                "release_date": row["release_date"], "genre": row["genre"], "director": "",
+                "actors": "", "cast": "", "country": "", "rating": "0", "imdb_id": "",
+                "tmdb_id": "", "youtube_trailer": "", "backdrop_path": [], "cover": "",
+                "bitrate": 0, "video": {}, "audio": {},
+            },
+            "movie_data": {key: row[key] for key in (
+                "stream_id", "name", "added", "category_id", "category_ids",
+                "container_extension", "custom_sid", "direct_source")},
+        }
 
     from apps.vod.models import M3UMovieRelation
     from django.utils import timezone
