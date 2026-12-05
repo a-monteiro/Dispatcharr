@@ -29,10 +29,14 @@ class XCGetVodInfoArtworkTests(TestCase):
             custom_properties={'enable_vod': True},
         )
         self.movie = Movie.objects.create(name='Solo Movie', year=2020)
+        from apps.vod.models import VODCategory, M3UVODCategoryRelation
+        category = VODCategory.objects.create(name='Configured movies', category_type='movie')
+        M3UVODCategoryRelation.objects.create(m3u_account=self.account, category=category, enabled=True)
         self.relation = M3UMovieRelation.objects.create(
             m3u_account=self.account,
             movie=self.movie,
             stream_id='m-1',
+            category=category,
             last_advanced_refresh=timezone.now(),
             custom_properties={'detailed_fetched': True},
         )

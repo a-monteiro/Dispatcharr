@@ -14,6 +14,7 @@ from django.shortcuts import get_object_or_404
 from django.views.decorators.csrf import csrf_exempt
 from apps.vod.models import Movie, Series, Episode, M3UMovieRelation, M3UEpisodeRelation
 from apps.vod.utils import is_vod_movies_enabled, is_vod_series_enabled
+from apps.vod.xc_policy import enabled_xc_relations
 from apps.m3u.models import M3UAccountProfile
 from apps.proxy.vod_proxy.multi_worker_connection_manager import (
     MultiWorkerVODConnectionManager,
@@ -81,6 +82,18 @@ def _parse_timeshift_params(request):
     return utc_start, utc_end, offset
 
 
+def _xc_eligible_m3u_profile_ids(candidates):
+    """Profile ids (as strings) of the accounts behind category-eligible relations."""
+    account_ids = {cand.m3u_account_id for cand in candidates or ()}
+    if not account_ids:
+        return frozenset()
+    return frozenset(
+        str(pk) for pk in M3UAccountProfile.objects.filter(
+            m3u_account_id__in=account_ids
+        ).values_list("id", flat=True)
+    )
+
+
 def _content_type_for_obj(content_obj):
     """Map a resolved content object to the Redis connection content_type string."""
     if isinstance(content_obj, Movie):
@@ -100,6 +113,7 @@ def _find_resumable_vod_session(
     utc_end=None,
     offset=None,
     wait_for_active=False,
+    enforce_xc_category=False,
 ):
     """
     Return the session_id a request without one should resume, or None.
@@ -126,11 +140,19 @@ def _find_resumable_vod_session(
     them may belong to another device and the limits end the oldest stream
     when the new session starts.
     """
-    content_obj, _relation, _candidates = _get_content_and_relation(
-        content_type, content_id, preferred_m3u_account_id, preferred_stream_id
+    content_obj, _relation, candidates = _get_content_and_relation(
+        content_type, content_id, preferred_m3u_account_id, preferred_stream_id,
+        enforce_xc_category=enforce_xc_category,
     )
     if not content_obj:
         return None
+    allowed_m3u_profile_ids = None
+    if enforce_xc_category:
+        # XC playback may only resume a session bound to a profile of an
+        # account whose relation sits in an enabled category. Fail closed.
+        allowed_m3u_profile_ids = _xc_eligible_m3u_profile_ids(candidates)
+        if not allowed_m3u_profile_ids:
+            return None
 
     try:
         manager = MultiWorkerVODConnectionManager.get_instance()
@@ -144,6 +166,7 @@ def _find_resumable_vod_session(
             utc_end=utc_end,
             offset=offset,
             include_active=wait_for_active,
+            allowed_m3u_profile_ids=allowed_m3u_profile_ids,
         )
         if not matches:
             return None
@@ -263,6 +286,7 @@ def _select_vod_stream(
     profile_id=None,
     session_id=None,
     allowed_m3u_profiles=None,
+    enforce_xc_category=False,
 ):
     """
     Resolve content to a provider URL and M3U profile.
@@ -275,7 +299,8 @@ def _select_vod_stream(
     and final_stream_url; or None when nothing usable is found.
     """
     content_obj, relation, candidates = _get_content_and_relation(
-        content_type, content_id, preferred_m3u_account_id, preferred_stream_id
+        content_type, content_id, preferred_m3u_account_id, preferred_stream_id,
+        enforce_xc_category=enforce_xc_category,
     )
     if not content_obj or not relation:
         return None
@@ -336,12 +361,13 @@ def _select_vod_stream(
             "m3u_profile": m3u_profile,
             "current_connections": current_connections,
             "final_stream_url": final_stream_url,
+            "candidates": candidates,
         }
 
     return None
 
 
-def _get_content_and_relation(content_type, content_id, preferred_m3u_account_id=None, preferred_stream_id=None):
+def _get_content_and_relation(content_type, content_id, preferred_m3u_account_id=None, preferred_stream_id=None, enforce_xc_category=False):
     """Get the content object and its M3U relation"""
     try:
         logger.info(f"[CONTENT-LOOKUP] Looking up {content_type} with UUID {content_id}")
@@ -399,10 +425,11 @@ def _get_content_and_relation(content_type, content_id, preferred_m3u_account_id
             # Materialise the active relations once (single DB hit), ordered by
             # priority. Selection below is done in memory, and the full ordered
             # list is returned so the caller can fail over without re-querying.
+            candidate_qs = content_obj.m3u_relations.filter(m3u_account__is_active=True)
+            if enforce_xc_category:
+                candidate_qs = enabled_xc_relations(candidate_qs, content_type)
             candidates = list(
-                content_obj.m3u_relations
-                .filter(m3u_account__is_active=True)
-                .select_related('m3u_account__user_agent')
+                candidate_qs.select_related('m3u_account__user_agent')
                 .order_by('-m3u_account__priority', 'id')
             )
 
@@ -474,10 +501,11 @@ def _get_content_and_relation(content_type, content_id, preferred_m3u_account_id
             # Materialise the active relations once (single DB hit), ordered by
             # priority. Selection below is done in memory, and the full ordered
             # list is returned so the caller can fail over without re-querying.
+            candidate_qs = content_obj.m3u_relations.filter(m3u_account__is_active=True)
+            if enforce_xc_category:
+                candidate_qs = enabled_xc_relations(candidate_qs, content_type)
             candidates = list(
-                content_obj.m3u_relations
-                .filter(m3u_account__is_active=True)
-                .select_related('m3u_account__user_agent')
+                candidate_qs.select_related('m3u_account__user_agent')
                 .order_by('-m3u_account__priority', 'id')
             )
 
@@ -517,10 +545,11 @@ def _get_content_and_relation(content_type, content_id, preferred_m3u_account_id
             logger.info(f"[CONTENT-FOUND] First episode: {episode.name} (ID: {episode.id})")
 
             # Materialise once (single DB hit), ordered by priority; select in memory.
+            candidate_qs = episode.m3u_relations.filter(m3u_account__is_active=True)
+            if enforce_xc_category:
+                candidate_qs = enabled_xc_relations(candidate_qs, 'episode')
             candidates = list(
-                episode.m3u_relations
-                .filter(m3u_account__is_active=True)
-                .select_related('m3u_account__user_agent')
+                candidate_qs.select_related('m3u_account__user_agent')
                 .order_by('-m3u_account__priority', 'id')
             )
 
@@ -769,6 +798,7 @@ def stream_vod(
     user=None,
     *,
     check_network=True,
+    enforce_xc_category=False,
 ):
     """
     Stream VOD content (movies or series episodes) with session-based connection reuse
@@ -873,6 +903,7 @@ def stream_vod(
                 utc_end=utc_end,
                 offset=offset,
                 wait_for_active=True,
+                enforce_xc_category=enforce_xc_category,
             )
             if resumed_session_id:
                 logger.info(
@@ -895,6 +926,7 @@ def stream_vod(
                     preferred_stream_id,
                     profile_id,
                     allowed_m3u_profiles=get_allowed_m3u_profiles(user),
+                    enforce_xc_category=enforce_xc_category,
                 )
                 if not selected:
                     logger.error(
@@ -943,6 +975,7 @@ def stream_vod(
             preferred_stream_id,
             profile_id,
             session_id,
+            enforce_xc_category=enforce_xc_category,
         )
         if not selected:
             logger.error(
@@ -987,6 +1020,10 @@ def stream_vod(
             offset=offset,
             range_header=range_header,
             user=user,
+            allowed_m3u_profile_ids=(
+                _xc_eligible_m3u_profile_ids(selected["candidates"])
+                if enforce_xc_category else None
+            ),
         )
 
         logger.info(f"[VOD-SUCCESS] Stream response created successfully, type: {type(response)}")
@@ -1542,7 +1579,7 @@ def stream_xc_movie(request, username, password, stream_id, extension):
 
     try:
         # Order by account priority to get the best relation when multiple exist
-        movie_relation = M3UMovieRelation.objects.select_related('movie').filter(**filters).order_by('-m3u_account__priority', 'id').first()
+        movie_relation = enabled_xc_relations(M3UMovieRelation.objects.select_related('movie').filter(**filters)).order_by('-m3u_account__priority', 'id').first()
         if not movie_relation:
             return JsonResponse({"error": "Movie not found"}, status=404)
     except (M3UMovieRelation.DoesNotExist, M3UMovieRelation.MultipleObjectsReturned):
@@ -1556,6 +1593,7 @@ def stream_xc_movie(request, username, password, stream_id, extension):
         profile_id,
         user,
         check_network=False,
+        enforce_xc_category=True,
     )
 
 @api_view(["GET"])
@@ -1576,7 +1614,7 @@ def stream_xc_episode(request, username, password, stream_id, extension):
     # Users with series access get episodes from all active M3U accounts
     filters = {"episode_id": stream_id, "m3u_account__is_active": True}
 
-    episode_relation = M3UEpisodeRelation.objects.select_related('episode').filter(**filters).order_by('-m3u_account__priority', 'id').first()
+    episode_relation = enabled_xc_relations(M3UEpisodeRelation.objects.select_related('episode').filter(**filters), 'episode').order_by('-m3u_account__priority', 'id').first()
     if not episode_relation:
         return JsonResponse({"error": "Episode not found"}, status=404)
 
@@ -1588,4 +1626,5 @@ def stream_xc_episode(request, username, password, stream_id, extension):
         profile_id,
         user,
         check_network=False,
+        enforce_xc_category=True,
     )

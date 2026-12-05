@@ -9,6 +9,10 @@ from django.test import RequestFactory, SimpleTestCase
 class TestStreamXcEpisodeMissingRelation(SimpleTestCase):
     def setUp(self):
         self.factory = RequestFactory()
+        # This mock-only test covers missing-row handling, not category policy.
+        policy = patch('apps.proxy.vod_proxy.views.enabled_xc_relations', side_effect=lambda qs, *_: qs)
+        policy.start()
+        self.addCleanup(policy.stop)
 
     def _call(self, stream_id='missing-id'):
         from apps.proxy.vod_proxy.views import stream_xc_episode

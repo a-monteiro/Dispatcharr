@@ -1246,8 +1246,21 @@ class MultiWorkerVODConnectionManager:
 
     def stream_content_with_session(self, session_id, content_obj, stream_url, m3u_profile,
                                   client_ip, client_user_agent, request,
-                                  utc_start=None, utc_end=None, offset=None, range_header=None, user=None):
-        """Stream content with Redis-backed persistent connection"""
+                                  utc_start=None, utc_end=None, offset=None, range_header=None, user=None,
+                                  allowed_m3u_profile_ids=None):
+        """Stream content with Redis-backed persistent connection
+
+        ``allowed_m3u_profile_ids`` (XC playback): when set, any session used
+        here (URL session, adopted idle session, or create-race winner) must be
+        bound to one of these profile ids; otherwise the request fails closed
+        with 409 and only this request's own reservations are undone.
+        """
+        def _profile_ineligible(state):
+            if allowed_m3u_profile_ids is None:
+                return False
+            return not state or str(state.m3u_profile_id) not in {
+                str(pid) for pid in allowed_m3u_profile_ids
+            }
 
         # Generate client ID
         content_type = "movie" if isinstance(content_obj, Movie) else "episode"
@@ -1295,6 +1308,7 @@ class MultiWorkerVODConnectionManager:
                     utc_start=utc_start,
                     utc_end=utc_end,
                     offset=offset,
+                    allowed_m3u_profile_ids=allowed_m3u_profile_ids,
                 )
                 if matching_session_id:
                     logger.info(
@@ -1337,6 +1351,20 @@ class MultiWorkerVODConnectionManager:
                         f"No matching idle session; creating under URL session"
                     )
                     effective_session_id = session_id
+
+            if existing_state and _profile_ineligible(existing_state):
+                # The URL session, or an adopted idle session whose profile
+                # changed after the scan, is not bound to an eligible XC
+                # provider. Undo only our temporary active-stream reservation;
+                # no provider slot was acquired yet.
+                logger.warning(
+                    f"[{client_id}] Session profile {existing_state.m3u_profile_id} "
+                    f"is not eligible for this XC request"
+                )
+                if active_streams_reserved:
+                    redis_connection.decrement_active_streams()
+                    active_streams_reserved = False
+                return HttpResponse("Session provider is no longer eligible", status=409)
 
             if matching_session_id and not existing_state:
                 # Idle INCR succeeded but the hash is unreadable. Do not create
@@ -1419,6 +1447,15 @@ class MultiWorkerVODConnectionManager:
                         return HttpResponse("Failed to create connection", status=500)
                     active_streams_reserved = True
                     raced_state = redis_connection._get_connection_state()
+                    if _profile_ineligible(raced_state):
+                        # The winner may be bound to an ineligible provider.
+                        # Drop only our INCR and our selected-profile reserve,
+                        # even on 0->1; never release the winner's shared slot.
+                        redis_connection.decrement_active_streams()
+                        active_streams_reserved = False
+                        self._decrement_profile_connections(m3u_profile.id)
+                        profile_connections_incremented = False
+                        return HttpResponse("Session provider is no longer eligible", status=409)
                     effective_profile = self._resolve_effective_profile(
                         raced_state,
                         m3u_profile,
@@ -2162,7 +2199,8 @@ class MultiWorkerVODConnectionManager:
     def find_matching_sessions(self, content_type: str, content_uuid: str,
                                client_ip: str, client_user_agent: str, user_id: str,
                                utc_start=None, utc_end=None, offset=None,
-                               include_active: bool = False) -> list[SessionMatch]:
+                               include_active: bool = False,
+                               allowed_m3u_profile_ids=None) -> list[SessionMatch]:
         """Every earlier session of this viewer on this content, best first.
 
         The content and the user must match, and the rest of the fingerprint
@@ -2175,9 +2213,17 @@ class MultiWorkerVODConnectionManager:
         kept only for the settle window so that it can be handed back, so it is
         the one to take. Running sessions follow, also most recently active
         first, and are never taken: they can only be waited on.
+
+        When ``allowed_m3u_profile_ids`` is given (XC category enforcement),
+        only sessions bound to one of those profile ids are listed; an empty
+        collection matches nothing.
         """
         if not self.redis_client:
             return []
+        allowed = (
+            None if allowed_m3u_profile_ids is None
+            else {str(pid) for pid in allowed_m3u_profile_ids}
+        )
 
         try:
             prefix = 'vod_persistent_connection:'
@@ -2200,6 +2246,11 @@ class MultiWorkerVODConnectionManager:
 
                     connection_data = self.redis_client.hgetall(key)
                     if not connection_data:
+                        continue
+
+                    if allowed is not None and str(
+                        connection_data.get('m3u_profile_id') or ''
+                    ) not in allowed:
                         continue
 
                     active = int(connection_data.get('active_streams') or 0) > 0
@@ -2236,11 +2287,13 @@ class MultiWorkerVODConnectionManager:
 
     def find_matching_idle_session(self, content_type: str, content_uuid: str,
                                    client_ip: str, client_user_agent: str, user_id: str,
-                                   utc_start=None, utc_end=None, offset=None) -> Optional[str]:
+                                   utc_start=None, utc_end=None, offset=None,
+                                   allowed_m3u_profile_ids=None) -> Optional[str]:
         """Find an idle session of this viewer on this content to resume."""
         matches = self.find_matching_sessions(
             content_type, content_uuid, client_ip, client_user_agent, user_id,
             utc_start=utc_start, utc_end=utc_end, offset=offset,
+            allowed_m3u_profile_ids=allowed_m3u_profile_ids,
         )
         return matches[0].session_id if matches else None
 

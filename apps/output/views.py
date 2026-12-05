@@ -5,6 +5,7 @@ from apps.channels.access import channels_queryset_for_user
 from apps.channels.models import Channel, ChannelProfile, ChannelGroup, Stream
 from apps.channels.utils import format_channel_number, is_catchup_enabled, resolve_epg_output_window
 from apps.vod.utils import is_vod_movies_enabled, is_vod_series_enabled, xc_language_suffix
+from apps.vod.xc_policy import enabled_xc_relations
 from django.db.models import Prefetch
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
@@ -1136,7 +1137,7 @@ def _xc_fetch_priority_distinct_relations(
     """
     from django.db import connection, transaction
 
-    narrow_qs = manager.filter(**rel_filters)
+    narrow_qs = enabled_xc_relations(manager.filter(**rel_filters))
 
     def _fetch_by_ids(ids):
         return list(
@@ -1186,7 +1187,9 @@ def xc_get_vod_categories(user):
     # Users with VOD access get it from all active M3U accounts
     categories = VODCategory.objects.filter(
         category_type='movie',
-        m3umovierelation__m3u_account__is_active=True
+        pk__in=enabled_xc_relations(M3UMovieRelation.objects.filter(
+            m3u_account__is_active=True,
+        )).values('category_id'),
     ).distinct().order_by(Lower("name"))
 
     for category in categories:
@@ -1284,7 +1287,9 @@ def xc_get_series_categories(user):
     # Users with VOD access get series from all active M3U accounts
     categories = VODCategory.objects.filter(
         category_type='series',
-        m3useriesrelation__m3u_account__is_active=True
+        pk__in=enabled_xc_relations(M3USeriesRelation.objects.filter(
+            m3u_account__is_active=True,
+        )).values('category_id'),
     ).distinct().order_by(Lower("name"))
 
     for category in categories:
@@ -1385,8 +1390,8 @@ def xc_get_series_info(request, user, series_id):
 
     try:
         series_relation = (
-            M3USeriesRelation.objects.select_related('series', 'series__logo')
-            .filter(**filters)
+            enabled_xc_relations(M3USeriesRelation.objects.select_related('series', 'series__logo')
+            .filter(**filters))
             .order_by('-m3u_account__priority', 'id')
             .first()
         )
@@ -1425,18 +1430,11 @@ def xc_get_series_info(request, user, series_id):
     # see a unified catalog). Prefer the highest-priority account's stream metadata.
     from apps.vod.models import Episode, M3UEpisodeRelation
 
-    episodes = list(
-        Episode.objects.filter(
-            series=series,
-            m3u_relations__m3u_account__is_active=True,
-        ).distinct().order_by('season_number', 'episode_number')
-    )
-
     relations_by_episode_id = {}
-    for rel in M3UEpisodeRelation.objects.filter(
-        episode_id__in=[ep.id for ep in episodes],
+    for rel in enabled_xc_relations(M3UEpisodeRelation.objects.filter(
+        episode__series=series,
         m3u_account__is_active=True,
-    ).select_related('m3u_account').only(
+    ), 'episode').select_related('m3u_account').only(
         'episode_id',
         'container_extension',
         'created_at',
@@ -1446,6 +1444,10 @@ def xc_get_series_info(request, user, series_id):
         # First row per episode wins due to priority/id ordering.
         if rel.episode_id not in relations_by_episode_id:
             relations_by_episode_id[rel.episode_id] = rel
+
+    episodes = list(Episode.objects.filter(
+        series=series, id__in=relations_by_episode_id,
+    ).order_by('season_number', 'episode_number'))
 
     # Group episodes by season
     seasons = {}
@@ -1660,7 +1662,7 @@ def xc_get_vod_info(request, user, vod_id):
 
     try:
         # Order by account priority to get the best relation when multiple exist
-        movie_relation = M3UMovieRelation.objects.select_related('movie', 'movie__logo').filter(**filters).order_by('-m3u_account__priority', 'id').first()
+        movie_relation = enabled_xc_relations(M3UMovieRelation.objects.select_related('movie', 'movie__logo').filter(**filters)).order_by('-m3u_account__priority', 'id').first()
         if not movie_relation:
             raise Http404()
         movie = movie_relation.movie

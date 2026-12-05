@@ -46,11 +46,16 @@ class XCGetSeriesInfoTests(TestCase):
             custom_properties={'enable_vod': True},
         )
         self.series = Series.objects.create(name='Shared Show', year=1989)
+        from apps.vod.models import VODCategory, M3UVODCategoryRelation
+        category = VODCategory.objects.create(name='Configured series', category_type='series')
+        for account in (self.account, self.other_account):
+            M3UVODCategoryRelation.objects.create(m3u_account=account, category=category, enabled=True)
 
         self.relation_a = M3USeriesRelation.objects.create(
             m3u_account=self.account,
             series=self.series,
             external_series_id='100',
+            category=category,
             last_episode_refresh=timezone.now(),
             custom_properties={'episodes_fetched': True, 'detailed_fetched': True},
         )
@@ -58,6 +63,7 @@ class XCGetSeriesInfoTests(TestCase):
             m3u_account=self.other_account,
             series=self.series,
             external_series_id='200',
+            category=category,
             last_episode_refresh=timezone.now(),
             custom_properties={'episodes_fetched': True, 'detailed_fetched': True},
         )

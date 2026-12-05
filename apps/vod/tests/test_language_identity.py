@@ -1404,10 +1404,17 @@ class XcSeriesPublishesSeriesIdTests(TestCase):
             )
         self.english = Series.objects.create(name="Show", tmdb_id="300")
         self.spanish = Series.objects.create(name="Show", tmdb_id="300", language="es")
+        # XC output requires an enabled category relation for the account.
+        from apps.vod.models import M3UVODCategoryRelation, VODCategory
+        category = VODCategory.objects.create(name="Configured series", category_type="series")
+        M3UVODCategoryRelation.objects.create(
+            m3u_account=self.account, category=category, enabled=True,
+        )
         for series, ext in ((self.english, "e"), (self.spanish, "s")):
             M3USeriesRelation.objects.create(
                 m3u_account=self.account,
                 series=series,
+                category=category,
                 external_series_id=ext,
                 last_episode_refresh=timezone.now(),
                 custom_properties={"episodes_fetched": True, "detailed_fetched": True},
