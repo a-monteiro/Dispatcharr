@@ -4,6 +4,7 @@ from django.urls import reverse
 from apps.channels.access import channels_queryset_for_user
 from apps.channels.models import Channel, ChannelProfile, ChannelGroup, Stream
 from apps.channels.utils import format_channel_number, is_catchup_enabled, resolve_epg_output_window
+from apps.timeshift.local_recordings import local_archive_days_by_channel, local_archive_windows
 from apps.vod.utils import is_vod_movies_enabled, is_vod_series_enabled, xc_language_suffix
 from apps.vod.xc_policy import enabled_xc_relations
 from django.db.models import Prefetch
@@ -737,6 +738,7 @@ def _xc_channel_entry(
     _logo_url_suffix,
     *,
     catchup_allowed=True,
+    local_archive_days=None,
 ):
     channel_num_int = channel_num_map.get(channel.id)
     if channel_num_int is None:
@@ -754,6 +756,11 @@ def _xc_channel_entry(
     else:
         tv_archive = 0
         tv_archive_duration = 0
+    # Local DVR recordings serve catch-up without a provider archive (custom).
+    local_days = (local_archive_days or {}).get(channel.id, 0) if catchup_allowed else 0
+    if local_days:
+        tv_archive = 1
+        tv_archive_duration = max(tv_archive_duration or 0, local_days)
 
     return {
         "num": channel_num_int,
@@ -780,10 +787,11 @@ def xc_get_live_streams(request, user, category_id=None):
     channels, channel_num_map, _get_default_group_id, _logo_url_prefix, _logo_url_suffix = \
         _xc_live_streams_setup(request, user, category_id)
     catchup_allowed = is_catchup_enabled(user=user)
+    local_days = local_archive_days_by_channel(user) if catchup_allowed else {}
     return [
         _xc_channel_entry(
             ch, channel_num_map, _get_default_group_id, _logo_url_prefix, _logo_url_suffix,
-            catchup_allowed=catchup_allowed,
+            catchup_allowed=catchup_allowed, local_archive_days=local_days,
         )
         for ch in channels
     ]
@@ -793,13 +801,14 @@ def _xc_stream_live_streams(request, user, category_id=None):
     channels, channel_num_map, _get_default_group_id, _logo_url_prefix, _logo_url_suffix = \
         _xc_live_streams_setup(request, user, category_id)
     catchup_allowed = is_catchup_enabled(user=user)
+    local_days = local_archive_days_by_channel(user) if catchup_allowed else {}
     yield "["
     sep = ""
     for channel in channels:
         yield sep + json.dumps(
             _xc_channel_entry(
                 channel, channel_num_map, _get_default_group_id, _logo_url_prefix, _logo_url_suffix,
-                catchup_allowed=catchup_allowed,
+                catchup_allowed=catchup_allowed, local_archive_days=local_days,
             )
         )
         sep = ","
@@ -961,6 +970,7 @@ def xc_get_epg(request, user, short=False):
         archive_window = None
 
     _epg_utc = dt_timezone.utc
+    local_windows = local_archive_windows(user, channel.id, now=now) if catchup_allowed else []
 
     for program in programs:
         title = program['title'] if isinstance(program, dict) else program.title
@@ -996,6 +1006,8 @@ def xc_get_epg(request, user, short=False):
         }
 
         if archive_window is not None and end < now and end > now - archive_window:
+            program_output["has_archive"] = 1
+        elif start <= now and any(ws <= start < we for ws, we in local_windows):
             program_output["has_archive"] = 1
         else:
             program_output["has_archive"] = 0

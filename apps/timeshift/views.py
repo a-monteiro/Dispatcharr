@@ -69,6 +69,7 @@ from .helpers import (
     parse_catchup_timestamp,
     resolve_catchup_duration,
 )
+from .local_recordings import serve_local_catchup
 from .sessions import catchup_session_exists, delete_catchup_session, resolve_catchup_playback
 from .stats import (
     EOF_PROBE_TAIL_BYTES,
@@ -363,6 +364,14 @@ def _serve_catchup(request, user, channel, timestamp, client_duration_hint=None)
 
     if parse_catchup_timestamp(timestamp) is None:
         return _finalize_timeshift_response(HttpResponseBadRequest("Invalid timestamp"))
+
+    # Local DVR recording covering this start: serve it without any provider
+    # connection, profile slot or live-channel start (custom).
+    local_response = serve_local_catchup(
+        request, user, channel, timestamp, client_duration_hint=client_duration_hint,
+    )
+    if local_response is not None:
+        return _finalize_timeshift_response(local_response)
 
     catchup_streams = get_channel_catchup_streams(channel)
     if not catchup_streams:
