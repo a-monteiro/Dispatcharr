@@ -1007,7 +1007,7 @@ def xc_get_epg(request, user, short=False):
 
         if archive_window is not None and end < now and end > now - archive_window:
             program_output["has_archive"] = 1
-        elif start <= now and any(ws <= start < we for ws, we in local_windows):
+        elif start <= now and any(start < we and end > ws for ws, we in local_windows):
             program_output["has_archive"] = 1
         else:
             program_output["has_archive"] = 0

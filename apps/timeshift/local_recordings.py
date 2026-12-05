@@ -312,6 +312,10 @@ def eligible_recordings_for_user(user):
     return recordings_queryset_for_user(queryset, user)
 
 
+# Lead allowed before a recording when the client gives no programme length.
+DEFAULT_LEAD_SECONDS = 30 * 60
+
+
 def _start_tolerance_seconds():
     try:
         from core.models import CoreSettings
@@ -321,14 +325,17 @@ def _start_tolerance_seconds():
     return max(pre, MIN_START_TOLERANCE_SECONDS)
 
 
-def find_local_recording(user, channel, requested_start):
+def find_local_recording(user, channel, requested_start, window_seconds=None):
     """Return ``(recording, source)`` covering *requested_start*, else None.
 
-    *requested_start* is an aware UTC datetime. The requested start may be
-    slightly before the recording (up to the DVR pre-roll, at least two
-    minutes); the offset is then clamped to 0.
+    *requested_start* is an aware UTC datetime. Guide programmes rarely line
+    up with the recording, so a request may start before the recording as
+    long as the requested window overlaps it: the client's programme length
+    when known, else ``DEFAULT_LEAD_SECONDS`` (never less than the DVR
+    pre-roll / two minutes). The offset is then clamped to 0.
     """
-    tolerance = timedelta(seconds=_start_tolerance_seconds())
+    lead = max(_start_tolerance_seconds(), float(window_seconds or DEFAULT_LEAD_SECONDS))
+    tolerance = timedelta(seconds=lead)
     candidates = (
         eligible_recordings_for_user(user)
         .filter(
@@ -462,7 +469,11 @@ def serve_local_catchup(request, user, channel, timestamp, client_duration_hint=
         return None
     requested_start = parsed.replace(tzinfo=dt_timezone.utc)
     try:
-        match = find_local_recording(user, channel, requested_start)
+        hint_window = client_duration_to_window(client_duration_hint)
+        match = find_local_recording(
+            user, channel, requested_start,
+            window_seconds=hint_window * 60 if hint_window else None,
+        )
     except Exception:
         logger.warning("Local catch-up lookup failed; falling through", exc_info=True)
         return None

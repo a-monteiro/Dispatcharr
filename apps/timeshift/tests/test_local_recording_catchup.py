@@ -267,6 +267,21 @@ class LocalCatchupViewTests(_RootMixin, TestCase):
             self.assertEqual(response.status_code, 200)
             self.assertTrue(self.body(response).startswith(_ts_bytes("seg_00000.ts")))
 
+    def test_guide_programme_starting_before_recording_plays_from_start(self):
+        # Televizo asked for 13:46 with a 141-minute programme; recording began 13:50.
+        start = self.live.start_time - timedelta(minutes=4)
+        with patch.object(lr, "IDLE_AFTER_FINISH_SECONDS", 0), \
+                patch.object(lr, "_make_status_probe", return_value=lambda: True):
+            response = self.get(self._ts(start), duration=141)
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(self.body(response).startswith(_ts_bytes("seg_00000.ts")))
+
+    def test_programme_ending_before_recording_falls_through(self):
+        start = self.live.start_time - timedelta(minutes=50)
+        with patch.object(ts_views, "get_channel_catchup_streams", return_value=[]):
+            response = self.get(self._ts(start), duration=30)
+        self.assertEqual(response.status_code, 400)
+
     def test_completed_recording_streams_ffmpeg_copy_from_offset(self):
         path = os.path.join(self.root, "DAZN", "done.mkv")
         with open(path, "wb") as handle:
