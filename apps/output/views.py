@@ -486,12 +486,11 @@ def _build_xc_server_info(request, hostname, port):
 
 
 def xc_get_info(request, user, full=False):
-    raw_host = request.get_host()
-    if ":" in raw_host:
-        hostname, port = raw_host.split(":", 1)
-    else:
-        hostname = raw_host
-        port = "443" if request.is_secure() else "80"
+    # Resolve all XC origin fields through the immediate-peer trust boundary.
+    public_origin = urlparse(build_absolute_uri_with_port(request, ""))
+    hostname = public_origin.hostname
+    protocol = public_origin.scheme
+    port = str(public_origin.port or (443 if protocol == "https" else 80))
 
     if user.stream_limit and user.stream_limit > 0:
         active_cons = len(get_user_active_connections(user.id))
@@ -512,7 +511,10 @@ def xc_get_info(request, user, full=False):
             "max_connections": str(max_connections),
             "allowed_output_formats": _xc_allowed_output_formats(user),
         },
-        "server_info": _build_xc_server_info(request, hostname, port),
+        "server_info": {
+            **_build_xc_server_info(request, hostname, port),
+            "server_protocol": protocol,
+        },
     }
 
     if full == True:
